@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""WriteBrake: acts before your Mac's SSD pays for it.
+
+Pauses the program that is about to push memory into swap, or that writes gigabytes to the internal SSD.
+It never ends a program, needs no admin rights and sends nothing anywhere.
+
+  writebrake now [SECONDS]   who writes to the internal SSD right now (default 10 seconds)
+  writebrake today           today's writes per program, swap and least free memory
+  writebrake status          is it running, what is paused, last events
+  writebrake on | off        pause programs | only watch (how it starts)
+  writebrake resume          let everything that is paused go on now
+  writebrake config          show the settings and where they are
+  writebrake watch           the watcher itself (`brew services start writebrake` runs it)
+"""
+import ctypes, fcntl, json, os, re, shlex, signal, struct, subprocess, sys, time
+from pathlib import Path
+
+VERSION = '0.1.0'
+HOME = Path(os.environ.get('WRITEBRAKE_HOME') or Path.home() / 'Library/Application Support/WriteBrake')
+GB, PAGE = 2 ** 30, os.sysconf('SC_PAGE_SIZE')
+KERNEL = 'macOS itself (file system)'
+SETTINGS = dict(
+    pause=False,             # False: only watch and write down what it would do
+    low_gb=3.0,              # memory: act when less room than this is left
+    calm_gb=7.0,             # memory: paused programs go on above this
+    write_gb=2.0,            # writes: act when one program wrote this much ...
+    write_minutes=10,        # ... to the internal SSD within this time, and pause it this long
+    longest_pause_minutes=15,
+    may_pause=[],            # extra program names you allow, for example ["llama-server"]
+    never_pause=[],          # program names to leave alone
+    when_low='',             # a command of yours for low memory, for example "ollama stop gemma3"
+    notify=True)
+
+libc = ctypes.CDLL(None)
+libproc = ctypes.CDLL('/usr/lib/libproc.dylib')
+_family_usage = libc.coalition_info_resource_usage
+_family_usage.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t]
+_host = libc.mach_host_self()
+
+
+# ---------- what macOS counts ----------
+
+def pids():
+    ids = (ctypes.c_int * 20000)()
+    return [p for p in ids[:max(0, libproc.proc_listallpids(ids, ctypes.sizeof(ids)))] if p > 0]
+
+
+def info(pid):
+    """(start time, bytes written to any drive, memory) of a program of this user, else None"""
+    b = (ctypes.c_uint64 * 80)()
+    return (b[10], b[19], b[9]) if libproc.proc_pid_rusage(pid, 4, ctypes.byref(b)) == 0 else None
+
+
+def started(pid):
+    i = info(pid)
+    return i and i[0]
+
+
+def parent(pid):
+    b = ctypes.create_string_buffer(64)
+    return struct.unpack_from('<I', b.raw, 4)[0] if libproc.proc_pidinfo(pid, 13, ctypes.c_uint64(0), b, 64) > 0 else 0
+
+
+def family_of(pid):
+    """macOS keeps one account per app or service, with everything it starts (a "coalition")"""
+    b = ctypes.create_string_buffer(64)
+    return struct.unpack_from('<Q', b.raw)[0] if libproc.proc_pidinfo(pid, 20, ctypes.c_uint64(0), b, 40) > 0 else None
+
+
+def family_usage(family):
+    """(internal, external, sent to any drive) in bytes since it started; also counts helpers that have ended"""
+    u = (ctypes.c_uint64 * 80)()
+    if _family_usage(family, ctypes.byref(u), ctypes.sizeof(u)):
+        return None
+    return max(0, u[12] + u[13] - u[14] + u[15]), max(0, u[16] + u[17] - u[18] + u[19]), u[7]
+
+
+def exe(pid):
+    b = ctypes.create_string_buffer(4096)
+    libproc.proc_pidpath(pid, b, 4096)
+    return b.value.decode('utf8', 'replace')
+
+
+def arguments(pid):
+    """a program's arguments, used only to find a readable name; never its environment, never saved"""
+    mib, b = (ctypes.c_int * 3)(1, 49, pid), ctypes.create_string_buffer(1 << 20)
+    n = ctypes.c_size_t(len(b))
+    if libc.sysctl(mib, 3, b, ctypes.byref(n), None, 0) or n.value < 5:
+        return []
+    raw = b.raw[:n.value]
+    argc = int.from_bytes(raw[:4], 'little')
+    return [a.decode('utf8', 'replace') for a in raw[4:].partition(b'\0')[2].lstrip(b'\0').split(b'\0')[:argc]]
+
+
+def name_of(pid):
+    path = exe(pid)
+    app = re.match(r'(?:/[^/]+)*?/([^/]+)\.app/', path)
+    if app and app[1] != 'Python':
+        return app[1]
+    base = os.path.basename(path)
+    if re.match(r'python|node|bun|deno|ruby|perl|bash|zsh|sh$', base, re.I):
+        args = arguments(pid)[1:]
+        for i, a in enumerate(args):
+            if a == '-m' and i + 1 < len(args):
+                return 'python -m ' + args[i + 1][:40]
+            if a in ('-c', '-e'):
+                break
+            if not a.startswith('-'):
+                return os.path.basename(a)[:50] or base
+    return base[:50] or 'short program'
+
+
+def _drives():
+    return re.split(r'\n(?=\+-o )', subprocess.run(['/usr/sbin/ioreg', '-r', '-c', 'IOBlockStorageDriver', '-l', '-w0'], capture_output=True, text=True, timeout=30).stdout)
+
+
+def ssd_bytes():
+    """bytes written to the internal SSD since the start of the Mac, counted by its driver"""
+    for block in _drives():
+        n = re.search(r'Bytes \(Write\)"=(\d+)', block)
+        if n and re.search(r'\+-o APPLE SSD', block):
+            return int(n[1])
+    return None
+
+
+class _VM(ctypes.Structure):
+    _fields_ = ([(n, ctypes.c_uint32) for n in ('free', 'active', 'inactive', 'wired')]
+                + [(n, ctypes.c_uint64) for n in ('zero', 'react', 'pageins', 'pageouts', 'faults', 'cow', 'lookups', 'hits', 'purges')]
+                + [(n, ctypes.c_uint32) for n in ('purgeable', 'speculative')]
+                + [(n, ctypes.c_uint64) for n in ('decomp', 'comp', 'swapins', 'swapouts')]
+                + [(n, ctypes.c_uint32) for n in ('compressor', 'throttled', 'files', 'anonymous')] + [('rest', ctypes.c_uint64 * 17)])
+
+
+def memory():
+    """(GB a program can still take without swap, bytes moved to swap since the start of the Mac)
+    Room = free + purgeable + file cache above 1.5 GB. The usual "free" number is close to zero on a healthy Mac."""
+    v = _VM()
+    n = ctypes.c_uint32(ctypes.sizeof(v) // 4)
+    if libc.host_statistics64(_host, 4, ctypes.byref(v), ctypes.byref(n)):
+        raise OSError('macOS did not give memory figures')
+    return (v.free + v.purgeable) * PAGE / GB + max(0, v.files * PAGE / GB - 1.5), v.swapouts * PAGE
+
+
+# ---------- what may be paused ----------
+
+SYSTEM = re.compile(r'^/(?:System|usr/libexec|usr/sbin|sbin|bin|usr/bin|Library/Apple)/')
+WORKERS = re.compile(r'^(?:python[\d.]*|node|bun|deno|ruby|ffmpeg|blender|curl|wget|aria2c|yt-dlp|zstd|swift-.*|clang.*|ld|cargo|rustc|go|make|ninja|cmake)$', re.I)
+NEVER = re.compile(r'^(?:writebrake|claude|codex|gemini|git.*|ssh.*|tmux.*|screen|sqlite.*|postgres|mysqld|mongod|redis.*|rsync|restic|borg|rclone|kopia|qemu.*|limactl|colima|docker.*|hdiutil)$|backup|mcp', re.I)
+
+
+def verdict(pid, settings):
+    """'' when the program may be paused, else why not"""
+    if info(pid) is None:
+        return 'belongs to macOS or another user'
+    path, name = exe(pid), name_of(pid)
+    base = os.path.basename(path)
+    p = os.getpid()
+    while p > 1:
+        if p == pid:
+            return 'WriteBrake depends on it'
+        p = parent(p)
+    if name in settings['never_pause'] or base in settings['never_pause']:
+        return 'on your never list'
+    p, names = pid, []
+    while p > 1 and len(names) < 12:
+        names += [os.path.basename(exe(p)), name_of(p)] if info(p) else []
+        p = parent(p)
+    if any(NEVER.search(n) for n in names[:2]) or any(re.search('backup|restic|borg|kopia', n, re.I) for n in names):
+        return 'protected'
+    if name in settings['may_pause'] or base in settings['may_pause']:
+        return ''
+    if re.search(r'\.app/', path) and not re.search(r'/Python\.app/', path) and base.lower() != 'blender':
+        return 'an app with a window'
+    if SYSTEM.match(path) and base != 'curl':
+        return 'part of macOS'
+    return '' if WORKERS.match('python' if base == 'Python' else base) else 'unknown program: add it to may_pause if you want it paused'
+
+
+# ---------- state ----------
+
+def load(path, default):
+    try:
+        d = json.loads(Path(path).read_text())
+        return d if isinstance(d, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def save(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + '.%d.tmp' % os.getpid())
+    tmp.write_text(json.dumps(data, indent=1))
+    os.replace(tmp, path)
+
+
+def settings():
+    s = dict(SETTINGS)
+    s.update({k: v for k, v in load(HOME / 'settings.json', {}).items() if k in SETTINGS and isinstance(v, (int, float) if isinstance(SETTINGS[k], float) else type(SETTINGS[k]))})
+    return s
+
+
+def notify(text):
+    subprocess.run(['/usr/bin/osascript', '-e', 'on run a', '-e', 'display notification (item 1 of a) with title "WriteBrake"', '-e', 'end run', text], capture_output=True, timeout=10)
+
+
+class Pauses:
+    """who is paused, kept on disk so that nothing stays paused after a crash"""
+    def __init__(self, conf, tell=notify, now=time.time):
+        self.conf, self.tell, self.now = conf, tell, now
+        self.list = load(HOME / 'paused.json', [])
+
+    def note(self, **event):
+        HOME.mkdir(parents=True, exist_ok=True)
+        log = HOME / 'events.jsonl'
+        if log.exists() and log.stat().st_size > 1e6:
+            os.replace(log, HOME / 'events.old.jsonl')
+        with open(log, 'a') as f:
+            f.write(json.dumps(dict(at=time.strftime('%Y-%m-%d %H:%M:%S'), **event), ensure_ascii=False) + '\n')
+
+    def has(self, pid):
+        return any(x['pid'] == pid for x in self.list)
+
+    def pause(self, pid, kind, why, until):
+        """-> True when something was done or would have been done"""
+        name, start = name_of(pid), started(pid)
+        if not self.conf['pause']:
+            self.note(what='would pause', name=name, why=why)
+            return True
+        self.list.append(dict(pid=pid, start=start, name=name, kind=kind, at=self.now(), until=until))
+        save(HOME / 'paused.json', self.list)                 # first written down, then paused
+        try:
+            if start is None or started(pid) != start:
+                raise OSError('it has ended')
+            os.kill(pid, signal.SIGSTOP)
+        except OSError:
+            self.list.pop()
+            save(HOME / 'paused.json', self.list)
+            return False
+        self.note(what='paused', name=name, why=why)
+        if self.conf['notify']:
+            self.tell('Paused %s: %s. It goes on by itself.' % (name, why))
+        return True
+
+    def resume(self, which=lambda x: True):
+        for x in [x for x in self.list if which(x)]:
+            if started(x['pid']) == x['start']:
+                try:
+                    os.kill(x['pid'], signal.SIGCONT)
+                    self.note(what='goes on', name=x['name'], after_s=round(self.now() - x['at']))
+                except OSError:
+                    pass
+            self.list.remove(x)
+            save(HOME / 'paused.json', self.list)
+
+
+# ---------- guard 1: memory, every second ----------
+
+class MemoryGuard:
+    def __init__(self, conf, pauses, day, now=time.time, measure=memory, sizes=None, judge=verdict):
+        self.conf, self.pauses, self.day, self.now, self.measure, self.judge = conf, pauses, day, now, measure, judge
+        self.sizes = sizes or (lambda: {p: i[2] for p in pids() for i in [info(p)] if i})
+        self.room, self.mem, self.quiet, self.helped = [], [], 0, 0
+
+    def danger(self):
+        t, room, swap = self.room[-1]
+        old = next(x for x in self.room if t - x[0] <= 5)
+        fall = (old[1] - room) / (t - old[0]) if t - old[0] >= 2 else 0
+        low = self.conf['low_gb']
+        if room < low:
+            return 'only %.1f GB of memory left' % room
+        if fall > .15 and room - 6 * fall < low / 2:
+            return '%.1f GB of memory left, falling %.1f GB a second' % (room, fall)
+        if swap - old[2] > 16e6 and room < self.conf['calm_gb']:
+            return 'macOS started to swap'
+
+    def look(self):
+        t = self.now()
+        room, swap = self.measure()
+        if self.room:
+            self.day['swap'] += max(0, swap - self.room[-1][2])
+        self.day['least_room'] = min(self.day['least_room'], round(room, 1))
+        self.room = [x for x in self.room if t - x[0] < 30] + [(t, room, swap)]
+        self.mem = [x for x in self.mem if t - x[0] < 20] + [(t, self.sizes())]
+        why = self.danger()
+        if not why and room > self.conf['calm_gb']:
+            self.pauses.resume(lambda x: x['kind'] == 'memory')
+        self.pauses.resume(lambda x: x['until'] <= t)
+        if not why or t < self.quiet:
+            return
+        self.quiet = t + 2
+        if self.conf['when_low'] and self.conf['pause'] and t - self.helped > 300:
+            self.helped = t
+            self.pauses.note(what='your command', why=why)
+            try:
+                subprocess.Popen(shlex.split(self.conf['when_low']), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except (OSError, ValueError) as e:
+                self.pauses.note(what='your command failed', error=str(e)[:200])
+        old, new = self.mem[0][1], self.mem[-1][1]
+        left = []
+        for grew, pid in sorted(((m - old.get(p, 0), p) for p, m in new.items() if m - old.get(p, 0) > .4 * GB), reverse=True):
+            if self.pauses.has(pid):
+                continue
+            no = self.judge(pid, self.conf)
+            if no:
+                left.append('%s +%.1f GB (%s)' % (name_of(pid), grew / GB, no))
+            elif self.pauses.pause(pid, 'memory', '%s, it grew %.1f GB' % (why, grew / GB), t + 60 * self.conf['longest_pause_minutes']):
+                if not self.conf['pause']:
+                    self.quiet = t + 60
+                return
+        if left:
+            self.quiet = t + 60
+            self.pauses.note(what='left alone', why=why, programs=left[:5])
+
+
+# ---------- guard 2: writes, every two seconds ----------
+
+class Writers:
+    """look() often, take() for everything since the last take()"""
+    def __init__(self):
+        self.fam, self.names, self.last, self.prog, self.top = {}, {}, {}, {}, 0
+        self.look(True)
+        self.add, self.by = {}, {}
+        self.base = (ssd_bytes() or 0, memory()[1], time.time())
+
+    def look(self, first=False):
+        if first:
+            self.add, self.by = {}, {}
+        now = pids()
+        for p in set(self.fam) - set(now):
+            del self.fam[p]
+            self.prog.pop(p, None)
+        for p in now:
+            i = info(p)
+            if p not in self.fam:
+                c = self.fam[p] = family_of(p)
+                if c is not None and (c not in self.names or first and parent(p) == 1):
+                    self.names[c] = KERNEL if c == 1 else name_of(p)
+                self.prog[p] = i[1] if i and first else 0
+            if i and i[1] > self.prog[p]:
+                self.by[p] = self.by.get(p, 0) + i[1] - self.prog[p]
+                self.prog[p] = i[1]
+        known = max([self.top] + list(self.names))
+        # the first look takes every family, sleeping ones too: their old total is where we start, never news
+        ids = range(1, known + 400) if first else set(self.names) | set(self.last) | set(range(self.top + 1, known + 40))
+        for c in ids:
+            u = family_usage(c)
+            if u is None:
+                self.last.pop(c, None)
+                continue
+            self.top = max(self.top, c)
+            old = self.last.get(c) or (u if first else (0, 0, 0))
+            self.last[c] = u
+            d = [max(0, a - b) for a, b in zip(u, old)]
+            if any(d):
+                e = self.add.setdefault(c, [self.names.get(c, 'short service'), 0, 0, 0])
+                for i in range(3):
+                    e[i + 1] += d[i]
+
+    def take(self):
+        end = (ssd_bytes() or 0, memory()[1], time.time())
+        ssd, swap, seconds = (b - a for a, b in zip(self.base, end))
+        self.base = end
+        fam, ext = {}, {}
+        for c, (name, internal, external, sent) in self.add.items():
+            b = max(0, sent - swap) if c == 1 else internal
+            if b:
+                fam[name] = fam.get(name, 0) + b
+            if external:
+                ext[name] = ext.get(name, 0) + external
+        # macOS calls a mounted disk image "internal" wherever its file lies: no more than the drive itself counted can be true
+        for name in sorted(fam, key=lambda n: ('diskimage' not in n.lower(), -fam[n])):
+            fam[name] -= min(fam[name], max(0, sum(fam.values()) - max(0, ssd - swap)))
+        by = {p: (self.names.get(self.fam.get(p), '?'), b) for p, b in self.by.items() if p in self.fam}
+        self.add, self.by = {}, {}
+        return dict(ssd=ssd, swap=swap, seconds=seconds, programs=fam, external=ext, by=by)
+
+
+class WriteGuard:
+    def __init__(self, conf, pauses, now=time.time, judge=verdict):
+        self.conf, self.pauses, self.now, self.judge = conf, pauses, now, judge
+        self.rows, self.hot = [], {}
+
+    def minute(self, r):
+        t, limit = self.now(), self.conf['write_gb'] * 1e9
+        self.rows = [x for x in self.rows if t - x[0] < 60 * self.conf['write_minutes']] + [(t, r)]
+        rows = [x[1] for x in self.rows]
+        ssd = sum(x['ssd'] - x['swap'] for x in rows)          # swap has its own guard
+        total = {}
+        for x in rows:
+            for n, b in x['programs'].items():
+                total[n] = total.get(n, 0) + b
+        over = [n for n, b in total.items() if n != KERNEL and b > limit and ssd > limit and r['programs'].get(n, 0) > limit / 60]
+        self.hot = {n: self.hot.get(n, 0) + 1 for n in over}
+        for n in over:
+            if self.hot[n] >= 2:                                # two minutes in a row
+                self.hot[n] = -int(self.conf['write_minutes'])
+                self.act(n, total[n], rows, limit)
+
+    def act(self, family, wrote, rows, limit):
+        outside = sum(x['external'].get(family, 0) for x in rows)
+        by = {}
+        for x in rows:
+            for p, (f, b) in x['by'].items():
+                if f == family:
+                    by[p] = by.get(p, 0) + b
+        why = 'it wrote %.1f GB to the internal SSD in %d minutes' % (wrote / 1e9, self.conf['write_minutes'])
+        # one counter per program for all drives: what external drives can explain is no proof
+        big = sorted(((b - outside, p) for p, b in by.items() if b - outside > .3 * wrote and started(p) and not self.pauses.has(p)), reverse=True)[:3]
+        if not big:
+            self.pauses.note(what='left alone', why=why, programs=[family + ' (no single program that surely did it)'])
+        for _, p in big:
+            no = self.judge(p, self.conf)
+            if no:
+                self.pauses.note(what='left alone', why=why, programs=['%s (%s)' % (name_of(p), no)])
+            else:
+                self.pauses.pause(p, 'writes', why, self.now() + 60 * self.conf['write_minutes'])
+
+
+# ---------- watcher and command line ----------
+
+def new_day(day):
+    d = load(HOME / 'days' / (day + '.json'), {})
+    return dict(dict(day=day, ssd=0, swap=0, least_room=9999, seconds=0, programs={}), **d)
+
+
+def add(day, r):
+    day['ssd'] += r['ssd']
+    day['seconds'] += r['seconds']
+    for n, b in r['programs'].items():
+        day['programs'][n] = day['programs'].get(n, 0) + b
+
+
+def keep(day):
+    d = dict(day, programs=dict(sorted(((n, round(b)) for n, b in day['programs'].items() if b > 1e6), key=lambda x: -x[1])[:40]))
+    save(HOME / 'days' / (day['day'] + '.json'), d)
+    for old in sorted((HOME / 'days').glob('*.json'))[:-90]:
+        old.unlink()
+
+
+def watch(seconds=None, minute=60, judge=verdict):
+    HOME.mkdir(parents=True, exist_ok=True)
+    lock = open(HOME / 'watch.lock', 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit('WriteBrake is already running.')
+    stop = []
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, lambda *_: stop.append(1))
+    conf = settings()
+    pauses = Pauses(conf)
+    pauses.resume()                                            # left over from a crash
+    day = new_day(time.strftime('%Y-%m-%d'))
+    memory_guard, writers, write_guard = MemoryGuard(conf, pauses, day, judge=judge), Writers(), WriteGuard(conf, pauses, judge=judge)
+    began = last = saved = time.time()
+    n = 0
+    try:
+        while not stop and (seconds is None or time.time() - began < seconds):
+            t = time.time()
+            n += 1
+            try:
+                memory_guard.look()
+                if n % 2 == 0:
+                    writers.look()
+                if t - last >= minute:
+                    last = t
+                    fresh = settings()
+                    if conf['pause'] and not fresh['pause']:
+                        pauses.resume()
+                    conf.update(fresh)
+                    r = writers.take()
+                    add(day, r)
+                    write_guard.minute(r)
+                    if day['day'] != time.strftime('%Y-%m-%d'):
+                        keep(day)
+                        day = memory_guard.day = new_day(time.strftime('%Y-%m-%d'))
+                if t - saved >= 300:
+                    saved = t
+                    keep(day)
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                pauses.note(what='error', error=repr(e)[:300])
+                time.sleep(5)
+            time.sleep(max(.1, 1 - (time.time() - t)))
+    finally:
+        pauses.resume()                                        # nothing stays paused without a watcher
+        add(day, writers.take())
+        keep(day)
+
+
+def running():
+    try:
+        with open(HOME / 'watch.lock') as f:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def size(b):
+    return '%.1f GB' % (b / 1e9) if b >= 1e9 else '%.0f MB' % (b / 1e6)
+
+
+def table(programs, limit=12):
+    rows = [(n, b) for n, b in sorted(programs.items(), key=lambda x: -x[1]) if b >= 5e5][:limit]
+    for n, b in rows:
+        print('%10s  %s' % (size(b), n))
+    if not rows:
+        print('  nothing worth naming')
+
+
+def main(argv):
+    do = argv[0] if argv else 'status'
+    if do in ('-h', '--help', 'help'):
+        print(__doc__.strip())
+    elif do in ('-v', '--version'):
+        print(VERSION)
+    elif do == 'watch':
+        watch()
+    elif do == 'now':
+        seconds = max(2, min(600, int(argv[1]))) if len(argv) > 1 else 10
+        w = Writers()
+        end = time.time() + seconds
+        while time.time() < end:
+            time.sleep(1)
+            w.look()
+        r = w.take()
+        print('%s to the internal SSD in %.0f s, %s of it swap. Room before swap: %.1f GB\n' % (size(r['ssd']), r['seconds'], size(r['swap']), memory()[0]))
+        table(r['programs'])
+    elif do == 'today':
+        f = HOME / 'days' / time.strftime('%Y-%m-%d.json')
+        d = load(f, {})
+        if not d:
+            sys.exit('No numbers yet. Start the watcher: brew services start writebrake')
+        print('%s to the internal SSD today, %s of it swap. Least room: %.1f GB. Watched %.1f h\n' % (size(d['ssd']), size(d['swap']), d['least_room'], d['seconds'] / 3600))
+        table(d['programs'])
+    elif do in ('on', 'off'):
+        s = load(HOME / 'settings.json', {})
+        s['pause'] = do == 'on'
+        save(HOME / 'settings.json', s)
+        print('WriteBrake now %s. Takes effect within a minute.' % ('pauses programs' if s['pause'] else 'only watches'))
+    elif do == 'resume':
+        Pauses(settings()).resume()
+        print('Nothing is paused.')
+    elif do == 'config':
+        print(HOME / 'settings.json')
+        print(json.dumps(settings(), indent=2))
+    elif do == 'status':
+        print('%s, %s. Room before swap: %.1f GB' % ('Running' if running() else 'Not running', 'pauses programs' if settings()['pause'] else 'only watches', memory()[0]))
+        for x in load(HOME / 'paused.json', []):
+            print('  paused: ' + x['name'])
+        log = HOME / 'events.jsonl'
+        for line in (log.read_text().splitlines() if log.exists() else [])[-6:]:
+            e = json.loads(line)
+            print('  %s  %s %s %s' % (e['at'], e['what'], e.get('name') or ', '.join(e.get('programs', [])), '(%s)' % e['why'] if e.get('why') else ''))
+    else:
+        sys.exit(__doc__.strip())
+
+
+if __name__ == '__main__':
+    if sys.platform != 'darwin':
+        sys.exit('WriteBrake is for macOS.')
+    try:
+        main(sys.argv[1:])
+    except ValueError as e:
+        sys.exit('Not understood: %s' % e)
