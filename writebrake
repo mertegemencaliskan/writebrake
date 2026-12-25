@@ -218,7 +218,17 @@ class Pauses:
         with open(log, 'a') as f:
             f.write(json.dumps(dict(at=time.strftime('%Y-%m-%d %H:%M:%S'), **event), ensure_ascii=False) + '\n')
 
+    def _lock(self):
+        HOME.mkdir(parents=True, exist_ok=True)
+        f = open(HOME / 'paused.lock', 'a')
+        fcntl.flock(f, fcntl.LOCK_EX)
+        self.list = load(HOME / 'paused.json', [])
+        return f
+
     def has(self, pid):
+        if not self.list:
+            return False
+        self.list = load(HOME / 'paused.json', [])
         return any(x['pid'] == pid for x in self.list)
 
     def pause(self, pid, kind, why, until):
@@ -227,31 +237,37 @@ class Pauses:
         if not self.conf['pause']:
             self.note(what='would pause', name=name, why=why)
             return True
-        self.list.append(dict(pid=pid, start=start, name=name, kind=kind, at=self.now(), until=until))
-        save(HOME / 'paused.json', self.list)                 # first written down, then paused
-        try:
-            if start is None or started(pid) != start:
-                raise OSError('it has ended')
-            os.kill(pid, signal.SIGSTOP)
-        except OSError:
-            self.list.pop()
-            save(HOME / 'paused.json', self.list)
-            return False
+        with self._lock():
+            if any(x['pid'] == pid for x in self.list):
+                return False
+            self.list.append(dict(pid=pid, start=start, name=name, kind=kind, at=self.now(), until=until))
+            save(HOME / 'paused.json', self.list)             # first written down, then paused
+            try:
+                if start is None or started(pid) != start:
+                    raise OSError('it has ended')
+                os.kill(pid, signal.SIGSTOP)
+            except OSError:
+                self.list.pop()
+                save(HOME / 'paused.json', self.list)
+                return False
         self.note(what='paused', name=name, why=why)
         if self.conf['notify']:
             self.tell('Paused %s: %s. It goes on by itself.' % (name, why))
         return True
 
     def resume(self, which=lambda x: True):
-        for x in [x for x in self.list if which(x)]:
-            if started(x['pid']) == x['start']:
-                try:
-                    os.kill(x['pid'], signal.SIGCONT)
-                    self.note(what='goes on', name=x['name'], after_s=round(self.now() - x['at']))
-                except OSError:
-                    pass
-            self.list.remove(x)
-            save(HOME / 'paused.json', self.list)
+        if not self.list:
+            return
+        with self._lock():
+            for x in [x for x in self.list if which(x)]:
+                if started(x['pid']) == x['start']:
+                    try:
+                        os.kill(x['pid'], signal.SIGCONT)
+                        self.note(what='goes on', name=x['name'], after_s=round(self.now() - x['at']))
+                    except OSError:
+                        pass
+                self.list.remove(x)
+                save(HOME / 'paused.json', self.list)
 
 
 # ---------- guard 1: memory, every second ----------

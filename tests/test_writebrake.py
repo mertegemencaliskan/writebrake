@@ -118,6 +118,16 @@ class Memory(Base):
         wb.Pauses(self.conf, self.said.append).resume()
         self.assertEqual(state(self.p), 'T')
 
+    def test_external_resume_syncs_running_watcher(self):
+        p2 = self.program('import time; time.sleep(120)')
+        self.assertTrue(self.pauses.pause(self.p.pid, 'memory', 'low', self.t + 60))
+        wb.Pauses(self.conf, self.said.append, lambda: self.t).resume()
+        self.assertFalse(self.pauses.has(self.p.pid))
+        self.assertTrue(self.pauses.pause(p2.pid, 'memory', 'low', self.t + 60))
+        self.assertEqual([x['pid'] for x in wb.load(wb.HOME / 'paused.json', [])], [p2.pid])
+        self.pauses.resume()
+        self.assertEqual(sum(x['what'] == 'goes on' and x['name'] == wb.name_of(self.p.pid) for x in self.log()), 2)
+
 
 class Writes(Base):
     def setUp(self):
