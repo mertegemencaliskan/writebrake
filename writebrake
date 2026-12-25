@@ -6,13 +6,14 @@ It never ends a program, needs no admin rights and sends nothing anywhere.
 
   writebrake now [SECONDS]   who writes to the internal SSD right now (default 10 seconds)
   writebrake today           today's writes per program, swap and least free memory
+  writebrake drives          every drive: written today and in its whole life
   writebrake status          is it running, what is paused, last events
   writebrake on | off        pause programs | only watch (how it starts)
   writebrake resume          let everything that is paused go on now
   writebrake config          show the settings and where they are
   writebrake watch           the watcher itself (`brew services start writebrake` runs it)
 """
-import ctypes, fcntl, json, os, re, shlex, signal, struct, subprocess, sys, time
+import ctypes, fcntl, hashlib, json, os, plistlib, re, shlex, shutil, signal, struct, subprocess, sys, time
 from pathlib import Path
 
 VERSION = '0.1.0'
@@ -442,6 +443,90 @@ class WriteGuard:
 
 # ---------- watcher and command line ----------
 
+def plugged():
+    """every real drive now: its counter starts at zero when it is plugged in"""
+    out = []
+    text = subprocess.run(['/usr/sbin/ioreg', '-r', '-c', 'IOBlockStorageDevice', '-d', '3', '-l', '-w0'], capture_output=True, text=True, timeout=30).stdout
+    for b in re.split(r'\n(?=\+-o )', text):
+        def g(k):
+            return (re.search(k, b) or [0, ''])[1].strip()
+        disk, wrote = g(r'"BSD Name" = "(disk\d+)"'), g(r'Bytes \(Write\)"=(\d+)')
+        if not disk or not wrote or 'Virtual Interface' in b:
+            continue
+        try:
+            since = round(os.stat('/dev/' + disk).st_mtime)
+        except OSError:
+            continue
+        model = g(r'"Product Name"="([^"]*)') or 'Drive'
+        out.append(dict(id=hashlib.sha1((g(r'"Serial Number"="([^"]*)') or model).encode()).hexdigest()[:8], disk=disk, model=model,
+                        internal=g(r'Interconnect Location"="([^"]*)') == 'Internal', since=since, wrote=int(wrote)))
+    return out
+
+
+def volume(disk):
+    """the name you see in Finder"""
+    def ask(*a):
+        return plistlib.loads(subprocess.run(['/usr/sbin/diskutil', *a], capture_output=True, timeout=30).stdout)
+    try:
+        parts = [p for w in ask('list', '-plist', disk)['AllDisksAndPartitions'] for p in w.get('Partitions', []) + [w]]
+        names = [p['VolumeName'] for p in parts if p.get('VolumeName') not in (None, '', 'EFI')]
+        stores = {p.get('DeviceIdentifier') for p in parts}
+        for c in ask('apfs', 'list', '-plist')['Containers']:
+            if stores & {x['DeviceIdentifier'] for x in c['PhysicalStores']}:
+                names += [v['Name'] for v in c['Volumes'] if not v.get('Roles')]
+        return names[0] if names else ''
+    except (KeyError, ValueError, OSError, subprocess.SubprocessError, plistlib.InvalidFileException):
+        return ''
+
+
+def lifetime(disk):
+    """(bytes written in its whole life, percent worn) from the drive itself; needs smartctl, many USB cases do not answer"""
+    tool = shutil.which('smartctl', path=os.environ.get('PATH', '') + ':/opt/homebrew/bin:/usr/local/bin')
+    try:
+        h = json.loads(subprocess.run([tool, '-j', '-A', '/dev/' + disk], capture_output=True, text=True, timeout=20).stdout)['nvme_smart_health_information_log']
+        return h['data_units_written'] * 512000, h.get('percentage_used')
+    except (TypeError, KeyError, ValueError, OSError, subprocess.SubprocessError):
+        return None, None
+
+
+def log_drives(read=plugged, name=volume, life=lifetime, now=time.time):
+    """drives.json: one entry per drive, written only when there is something new to see"""
+    HOME.mkdir(parents=True, exist_ok=True)
+    with open(HOME / 'drives.lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old, t = load(HOME / 'drives.json', {}), now()
+        today = time.strftime('%Y-%m-%d', time.localtime(t))
+        drives, here, news = {k: dict(v) for k, v in old.get('drives', {}).items()}, set(), t - old.get('at', 0) >= 300
+        for d in read():
+            new = d['id'] not in drives
+            e = drives.setdefault(d['id'], dict(model=d['model'], internal=d['internal'], first=round(t), counted=0, day=today, today=0, counter=d['wrote'], since=d['since']))
+            here.add(d['id'])
+            again = abs(e['since'] - d['since']) > 5 or d['wrote'] < e['counter']      # plugged in again, or the Mac started again
+            grew = d['wrote'] - (0 if again else e['counter'])
+            if e['day'] != today:
+                e.update(day=today, today=0)
+                news = True
+            e.update(counter=d['wrote'], since=d['since'], counted=e['counted'] + grew, today=e['today'] + grew)
+            if not e.get('name'):
+                e['name'] = 'Internal' if d['internal'] else name(d['disk'])
+            if new or again or t - e.get('asked', 0) >= 3600:
+                total, worn = life(d['disk'])
+                e['asked'] = round(t)
+                if total:
+                    e.update(life=total, worn=worn)
+            elif e.get('life'):
+                e['life'] += grew
+            news = news or new or again or not e.get('connected') or e['counted'] - old['drives'][d['id']]['counted'] >= 5e7
+            e['connected'] = True
+        for k, e in drives.items():
+            if k not in here and e.get('connected'):
+                e['connected'], news = False, True
+        data = dict(at=round(t), drives=drives)
+        if news:
+            save(HOME / 'drives.json', data)
+        return data
+
+
 def new_day(day):
     d = load(HOME / 'days' / (day + '.json'), {})
     return dict(dict(day=day, ssd=0, swap=0, least_room=9999, seconds=0, programs={}), **d)
@@ -494,6 +579,7 @@ def watch(seconds=None, minute=60, judge=verdict):
                     conf.update(fresh)
                     r = writers.take()
                     add(day, r)
+                    log_drives()
                     write_guard.minute(r)
                     if day['day'] != time.strftime('%Y-%m-%d'):
                         keep(day)
@@ -523,7 +609,7 @@ def running():
 
 
 def size(b):
-    return '%.1f GB' % (b / 1e9) if b >= 1e9 else '%.0f MB' % (b / 1e6)
+    return '%.2f TB' % (b / 1e12) if b >= 1e12 else '%.1f GB' % (b / 1e9) if b >= 1e9 else '%.0f MB' % (b / 1e6)
 
 
 def table(programs, limit=12):
@@ -559,6 +645,11 @@ def main(argv):
             sys.exit('No numbers yet. Start the watcher: brew services start writebrake')
         print('%s to the internal SSD today, %s of it swap. Least room: %.1f GB. Watched %.1f h\n' % (size(d['ssd']), size(d['swap']), d['least_room'], d['seconds'] / 3600))
         table(d['programs'])
+    elif do == 'drives':
+        for e in sorted(log_drives()['drives'].values(), key=lambda e: (not e['internal'], not e['connected'], e.get('name') or e['model'])):
+            whole = '%s in its life' % size(e['life']) if e.get('life') else '%s since %s' % (size(e['counted']), time.strftime('%d %b %Y', time.localtime(e['first'])))
+            print('%-14s %9s today  %s%s%s' % (e.get('name') or e['model'], size(e['today'] if e['day'] == time.strftime('%Y-%m-%d') else 0), whole,
+                                              ', %d%% worn' % e['worn'] if e.get('worn') is not None else '', '' if e['connected'] else ', not connected'))
     elif do in ('on', 'off'):
         s = load(HOME / 'settings.json', {})
         s['pause'] = do == 'on'

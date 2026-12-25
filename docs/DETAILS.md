@@ -10,6 +10,7 @@ Our numbers, before WriteBrake: 4.96 TB written, 2.18 TB of it swap. One MacBook
 |---|---|
 | `writebrake now` | Who writes to the SSD right now? |
 | `writebrake today` | Today's writes per program, swap, least room |
+| `writebrake drives` | What did every drive write, today and in its whole life? |
 | `writebrake status` | What is paused, what happened? |
 | `writebrake on` / `off` | Pause programs / only watch |
 | `writebrake resume` | Let everything paused go on now |
@@ -28,6 +29,10 @@ Our numbers, before WriteBrake: 4.96 TB written, 2.18 TB of it swap. One MacBook
 ```json
 { "pause": true, "when_low": "ollama stop gemma3" }
 ```
+
+## Drives
+
+`drives.json` lists every drive, internal and external. [Jarvis Switch](https://github.com/mertegemencaliskan/jarvis-switch) shows it in the menu bar and on the phone. The whole-life total comes from the drive itself and needs `brew install smartmontools`; many USB cases do not pass it on, then WriteBrake counts from the first day it saw the drive.
 
 ## Limits
 

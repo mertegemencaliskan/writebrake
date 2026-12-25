@@ -249,5 +249,59 @@ class Real(unittest.TestCase):
             folder.rmdir()
 
 
+class DriveLog(unittest.TestCase):
+    def setUp(self):
+        wb.HOME = Path(tempfile.mkdtemp(dir=HOME))
+        self.t = time.mktime((2026, 1, 1, 12, 0, 0, 0, 0, -1))
+        self.d = dict(id='a', disk='disk9', model='Test', internal=False, since=100, wrote=int(9e9))
+        self.total = (int(5e12), 1)
+
+    def look(self, wrote=None, minutes=1, drives=None, **k):
+        self.t += 60 * minutes
+        self.d.update(k, wrote=int(wrote if wrote is not None else self.d['wrote']))
+        return wb.log_drives(lambda: [dict(self.d)] if drives is None else drives, lambda d: 'Backup', lambda d: self.total, lambda: self.t)['drives']['a']
+
+    def test_counts_growth_not_the_past(self):
+        e = self.look()
+        self.assertEqual((e['today'], e['name'], e['life'], e['worn']), (0, 'Backup', 5e12, 1))
+        e = self.look(12e9)
+        self.assertEqual((e['today'], e['counted'], e['life']), (3e9, 3e9, 5.003e12))
+
+    def test_plugged_in_again_starts_at_zero(self):
+        self.look()
+        self.assertEqual(self.look(2e9, since=5000)['today'], 2e9)
+        self.assertEqual(self.look(1e9)['today'], 3e9)
+
+    def test_a_new_day_starts_at_zero_and_the_total_stays(self):
+        self.look()
+        self.look(10e9)
+        e = self.look(12e9, minutes=24 * 60)
+        self.assertEqual((e['today'], e['counted']), (2e9, 3e9))
+
+    def test_unplugged_stays_in_the_log(self):
+        self.look()
+        e = self.look(drives=[])
+        self.assertFalse(e['connected'])
+        self.assertTrue(self.look()['connected'])
+
+    def test_no_lifetime_when_the_drive_does_not_answer(self):
+        self.total = (None, None)
+        self.assertNotIn('life', self.look())
+
+    def test_quiet_drives_do_not_write_the_log(self):
+        self.look()
+        f = wb.HOME / 'drives.json'
+        before = f.stat().st_ino
+        self.look(9.01e9)
+        self.assertEqual(f.stat().st_ino, before)
+        self.assertEqual(self.look(9.06e9)['today'], 6e7)
+        self.assertNotEqual(f.stat().st_ino, before)
+
+    def test_the_real_internal_drive(self):
+        d = [x for x in wb.plugged() if x['internal']]
+        self.assertEqual(len(d), 1)
+        self.assertLess(abs(d[0]['wrote'] - wb.ssd_bytes()), 2e9)
+
+
 if __name__ == '__main__':
     unittest.main()
