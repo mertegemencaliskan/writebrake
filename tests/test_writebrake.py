@@ -161,6 +161,13 @@ class Writes(Base):
         self.minutes(4, 1, external=5, own=5)
         self.assertEqual({x['what'] for x in self.log()}, {'left alone'})
 
+    def test_reused_pid_is_not_paused_for_old_writes(self):
+        for _ in range(4):
+            self.t += 60
+            self.guard.minute(dict(ssd=1e9, swap=0, seconds=60, programs={'job': 1e9}, external={}, by={self.p.pid: ('job', 1e9, 1)}))
+        self.assertEqual({x['what'] for x in self.log()}, {'left alone'})
+        self.assertNotEqual(state(self.p), 'T')
+
 
 class Rules(Base):
     def test_who_may_be_paused(self):
@@ -211,7 +218,7 @@ w.watch(45, minute=3, judge=lambda pid, conf: '' if pid == %d else 'not part of 
 WRITER = '''
 import os, time
 time.sleep(4); f = open(%r, 'wb')
-for i in range(20): f.seek(0); f.write(os.urandom(2000000)); f.flush(); os.fsync(f.fileno()); time.sleep(.5)
+for i in range(56): f.seek(0); f.write(os.urandom(2000000)); f.flush(); os.fsync(f.fileno()); time.sleep(.5)
 time.sleep(60)
 '''
 

@@ -334,7 +334,7 @@ class MemoryGuard:
 class Writers:
     """look() often, take() for everything since the last take()"""
     def __init__(self):
-        self.fam, self.names, self.last, self.prog, self.top = {}, {}, {}, {}, 0
+        self.fam, self.names, self.last, self.prog, self.start, self.top = {}, {}, {}, {}, {}, 0
         self.look(True)
         self.add, self.by = {}, {}
         self.base = (ssd_bytes() or 0, memory()[1], time.time())
@@ -346,13 +346,18 @@ class Writers:
         for p in set(self.fam) - set(now):
             del self.fam[p]
             self.prog.pop(p, None)
+            self.start.pop(p, None)
         for p in now:
             i = info(p)
-            if p not in self.fam:
+            if p not in self.fam or (i and self.start.get(p) not in (None, i[0])):
                 c = self.fam[p] = family_of(p)
                 if c is not None and (c not in self.names or first and parent(p) == 1):
                     self.names[c] = KERNEL if c == 1 else name_of(p)
+                self.start[p] = i[0] if i else None
                 self.prog[p] = i[1] if i and first else 0
+                self.by.pop(p, None)
+            elif i and self.start.get(p) is None:
+                self.start[p] = i[0]
             if i and i[1] > self.prog[p]:
                 self.by[p] = self.by.get(p, 0) + i[1] - self.prog[p]
                 self.prog[p] = i[1]
@@ -387,7 +392,7 @@ class Writers:
         # macOS calls a mounted disk image "internal" wherever its file lies: no more than the drive itself counted can be true
         for name in sorted(fam, key=lambda n: ('diskimage' not in n.lower(), -fam[n])):
             fam[name] -= min(fam[name], max(0, sum(fam.values()) - max(0, ssd - swap)))
-        by = {p: (self.names.get(self.fam.get(p), '?'), b) for p, b in self.by.items() if p in self.fam}
+        by = {p: (self.names.get(self.fam.get(p), '?'), b, self.start.get(p)) for p, b in self.by.items() if p in self.fam}
         self.add, self.by = {}, {}
         return dict(ssd=ssd, swap=swap, seconds=seconds, programs=fam, external=ext, by=by)
 
@@ -417,12 +422,14 @@ class WriteGuard:
         outside = sum(x['external'].get(family, 0) for x in rows)
         by = {}
         for x in rows:
-            for p, (f, b) in x['by'].items():
+            for p, entry in x['by'].items():
+                f, b, *s = entry
                 if f == family:
-                    by[p] = by.get(p, 0) + b
+                    k = (p, s[0] if s else None)
+                    by[k] = by.get(k, 0) + b
         why = 'it wrote %.1f GB to the internal SSD in %d minutes' % (wrote / 1e9, self.conf['write_minutes'])
         # one counter per program for all drives: what external drives can explain is no proof
-        big = sorted(((b - outside, p) for p, b in by.items() if b - outside > .3 * wrote and started(p) and not self.pauses.has(p)), reverse=True)[:3]
+        big = sorted(((b - outside, p) for (p, s), b in by.items() if b - outside > .3 * wrote and (st := started(p)) and (s is None or st == s) and not self.pauses.has(p)), reverse=True)[:3]
         if not big:
             self.pauses.note(what='left alone', why=why, programs=[family + ' (no single program that surely did it)'])
         for _, p in big:
