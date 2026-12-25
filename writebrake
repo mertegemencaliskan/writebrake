@@ -167,12 +167,12 @@ def verdict(pid, settings):
         p = parent(p)
     if any(NEVER.search(n) for n in names[:2]) or any(re.search('backup|restic|borg|kopia', n, re.I) for n in names):
         return 'protected'
+    if not path or (SYSTEM.match(path) and base != 'curl'):
+        return 'part of macOS'
     if name in settings['may_pause'] or base in settings['may_pause']:
         return ''
     if re.search(r'\.app/', path) and not re.search(r'/Python\.app/', path) and base.lower() != 'blender':
         return 'an app with a window'
-    if SYSTEM.match(path) and base != 'curl':
-        return 'part of macOS'
     return '' if WORKERS.match('python' if base == 'Python' else base) else 'unknown program: add it to may_pause if you want it paused'
 
 

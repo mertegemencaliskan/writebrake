@@ -176,6 +176,8 @@ class Rules(Base):
         self.addCleanup(sleeper.wait)
         self.addCleanup(sleeper.kill)
         self.assertEqual(wb.verdict(sleeper.pid, self.conf), 'part of macOS')
+        self.conf['may_pause'] = ['sleep']
+        self.assertEqual(wb.verdict(sleeper.pid, self.conf), 'part of macOS')
 
     def test_protected_names(self):
         for n in ('claude', 'codex', 'postgres', 'redis-server', 'restic', 'my_backup.py', 'mcp-server.js', 'git-remote-https'):
