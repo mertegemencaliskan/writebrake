@@ -2,7 +2,19 @@
 
 It never ends a program, needs no admin rights and sends nothing anywhere.
 
-Our numbers, before WriteBrake: 4.96 TB written, 2.18 TB of it swap. One MacBook Pro (M5 Pro, 48 GB) running local AI, seven days in December 2026, counted by macOS and by the drive itself.
+## Our numbers
+
+One MacBook Pro (M5 Pro, 48 GB) running local AI in December 2026, counted by macOS and by the drive itself.
+
+| Internal SSD | Written | Of it swap |
+|---|---|---|
+| Before, 17 to 24 Dec, seven days | 4.96 TB | 2.18 TB |
+| 24 Dec, the day of the repairs | 461 GB | 116 GB |
+| 25 Dec | 120 GB | 13 GB |
+
+WriteBrake did not do this alone. Its numbers showed which of our own programs wrote too much, and we repaired them. A guard of the same design, built into our assistant, paused programs before memory ran out.
+
+**Live tests, 26 Dec.** A program that wrote 5 MB a second, with the limits set low for the test, was paused after 32 seconds. A program that filled the memory was paused with 4.8 GiB left and no swap so far. Seconds later an AI model loaded into the rest, and macOS swapped 16.7 GB: pausing stops growth, it frees nothing. That is what `when_low` below is for.
 
 ## Use
 
@@ -18,9 +30,9 @@ Our numbers, before WriteBrake: 4.96 TB written, 2.18 TB of it swap. One MacBook
 
 ## How it decides
 
-**Memory, every second.** Room is free memory plus the file cache macOS can drop at once. Below 3 GB, or falling so fast that it will be gone in seconds, the worker program that grew most in the last 20 seconds is paused. It goes on when 7 GB are free, at the latest after 15 minutes.
+**Memory, every second.** Room is free memory plus the file cache macOS can drop at once. Below 3 GiB, or falling so fast that it will be gone in seconds, the worker program that grew most in the last 20 seconds is paused. It goes on when 7 GiB are free, at the latest after 15 minutes.
 
-**Writes, every two seconds.** A program that wrote more than 2 GB in 10 minutes, two minutes in a row, is paused for 10 minutes. The drive's own counter has to agree, so writes to external drives and mounted disk images do not count.
+**Writes, every two seconds.** A program that wrote more than 2 GB in 10 minutes, two minutes in a row, is paused for 10 minutes. The drive's own counter has to agree. Writes to external drives and disk images are taken off, and so is every byte in doubt.
 
 **Who can be paused.** Only worker programs of your user: Python, Node, ffmpeg, Blender, compilers, downloads. Apps, macOS, shells, databases, backups, MCP servers and coding agents are reported and left alone. Add your own with `may_pause` and `never_pause`.
 
@@ -40,7 +52,8 @@ Our numbers, before WriteBrake: 4.96 TB written, 2.18 TB of it swap. One MacBook
 - A paused program answers nobody. Network connections can time out.
 - A job paused in the foreground of a terminal goes on in the background. Type `fg` to get it back.
 - If the watcher itself is force-quit, paused programs go on at its next start, or with `writebrake resume`.
-- Per-program numbers come from an undocumented macOS counter and may change with an update.
+- Per-program numbers come from an undocumented macOS counter and may change with an update. macOS cannot prove which drive took each program's bytes, so what is uncertain is shown as "without a name".
+- Drive totals start on the day WriteBrake first sees the drive. Around midnight, after a restart or while the watcher is off, they are estimates.
 - Tested on one Mac: M5 Pro, macOS 27.2.1. About 1% of one processor core, 25 MB of memory.
 
 ## Others worth knowing
@@ -52,7 +65,7 @@ Our numbers, before WriteBrake: 4.96 TB written, 2.18 TB of it swap. One MacBook
 ## Test
 
 ```sh
-python3 tests/test_writebrake.py
+python3 -B tests/test_writebrake.py
 ```
 
 The tests only pause programs they start themselves.

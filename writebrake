@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """WriteBrake: acts before your Mac's SSD pays for it.
 
-Pauses the program that is about to push memory into swap, or that writes gigabytes to the internal SSD.
+Can pause a worker when memory runs low or its estimated internal SSD writes cross your limit.
 It never ends a program, needs no admin rights and sends nothing anywhere.
 
   writebrake now [SECONDS]   who writes to the internal SSD right now (default 10 seconds)
@@ -12,13 +12,15 @@ It never ends a program, needs no admin rights and sends nothing anywhere.
   writebrake resume          let everything that is paused go on now
   writebrake config          show the settings and where they are
   writebrake watch           the watcher itself (`brew services start writebrake` runs it)
+
+What the numbers can and cannot tell: docs/DETAILS.md
 """
 import ctypes, fcntl, hashlib, json, os, plistlib, re, shlex, shutil, signal, struct, subprocess, sys, time
 from pathlib import Path
 
 VERSION = '0.1.0'
 HOME = Path(os.environ.get('WRITEBRAKE_HOME') or Path.home() / 'Library/Application Support/WriteBrake')
-GB, PAGE = 2 ** 30, os.sysconf('SC_PAGE_SIZE')
+GB, GIB, PAGE = 10 ** 9, 2 ** 30, os.sysconf('SC_PAGE_SIZE')
 KERNEL = 'macOS itself (file system)'
 SETTINGS = dict(
     pause=False,             # False: only watch and write down what it would do
@@ -111,17 +113,46 @@ def name_of(pid):
     return base[:50] or 'short program'
 
 
-def _drives():
-    return re.split(r'\n(?=\+-o )', subprocess.run(['/usr/sbin/ioreg', '-r', '-c', 'IOBlockStorageDriver', '-l', '-w0'], capture_output=True, text=True, timeout=30).stdout)
+def _drives(depth):
+    text = subprocess.run(['/usr/sbin/ioreg', '-r', '-c', 'IOBlockStorageDevice', '-d', str(depth), '-l', '-w0'],
+                          capture_output=True, text=True, timeout=30, check=True).stdout
+    return re.split(r'\n(?=\+-o )', text)
+
+
+def _ssd():
+    """One tree for the embedded drive, its Data container and the competing virtual counters."""
+    ssd, files, images = None, {}, {}
+    for block in _drives(9):
+        nodes = re.split(r'(?m)^[ |]*\+-o ', block)
+        driver = next((v for v in nodes if 'class IOBlockStorageDriver,' in v), '')
+        wrote = re.search(r'"Statistics" = \{[^\n]*?"Bytes \(Write\)"=(\d+)', driver)
+        if not wrote:
+            continue
+        if 'Virtual Interface' in block:
+            images[driver.split(',', 2)[1]] = int(wrote[1])
+        elif 'class IOEmbeddedNVMeBlockDevice,' in block and 'Interconnect Location"="Internal"' in block:
+            ssd = int(wrote[1])
+            df = subprocess.run(['/bin/df', '/System/Volumes/Data'], capture_output=True, text=True, timeout=10).stdout
+            home = re.search(r'^/dev/((disk\d+)s\d+)\s', df, re.M)
+            if not home:
+                continue
+            for v in nodes:
+                if 'class AppleAPFSVolume,' not in v:
+                    continue
+                disk = re.search(r'"BSD Name" = "((disk\d+)s\d+)"', v)
+                if disk and disk[2] == home[2] and '("VM")' not in v:     # the VM volume holds swap, counted on its own
+                    b = re.search(r'"Statistics" = \{[^\n]*?"Bytes written to block device"=(\d+)', v)
+                    if not b:
+                        return ssd, {}, images
+                    files[disk[1]] = int(b[1])
+            if home[1] not in files:
+                files.clear()
+    return ssd, files, images
 
 
 def ssd_bytes():
     """bytes written to the internal SSD since the start of the Mac, counted by its driver"""
-    for block in _drives():
-        n = re.search(r'Bytes \(Write\)"=(\d+)', block)
-        if n and re.search(r'\+-o APPLE SSD', block):
-            return int(n[1])
-    return None
+    return _ssd()[0]
 
 
 class _VM(ctypes.Structure):
@@ -133,13 +164,13 @@ class _VM(ctypes.Structure):
 
 
 def memory():
-    """(GB a program can still take without swap, bytes moved to swap since the start of the Mac)
-    Room = free + purgeable + file cache above 1.5 GB. The usual "free" number is close to zero on a healthy Mac."""
+    """(GiB a program can still take without swap, bytes moved to swap since the start of the Mac)
+    Room = free + purgeable + file cache above 1.5 GiB. The usual "free" number is close to zero on a healthy Mac."""
     v = _VM()
     n = ctypes.c_uint32(ctypes.sizeof(v) // 4)
     if libc.host_statistics64(_host, 4, ctypes.byref(v), ctypes.byref(n)):
         raise OSError('macOS did not give memory figures')
-    return (v.free + v.purgeable) * PAGE / GB + max(0, v.files * PAGE / GB - 1.5), v.swapouts * PAGE
+    return (v.free + v.purgeable) * PAGE / GIB + max(0, v.files * PAGE / GIB - 1.5), v.swapouts * PAGE
 
 
 # ---------- what may be paused ----------
@@ -197,7 +228,10 @@ def save(path, data):
 
 def settings():
     s = dict(SETTINGS)
-    s.update({k: v for k, v in load(HOME / 'settings.json', {}).items() if k in SETTINGS and isinstance(v, (int, float) if isinstance(SETTINGS[k], float) else type(SETTINGS[k]))})
+    for k, v in load(HOME / 'settings.json', {}).items():
+        if k in s and (type(v) is type(s[k]) or type(v) is int and type(s[k]) is float):
+            if type(v) not in (int, float) or 0 < v < float('inf'):
+                s[k] = v
     return s
 
 
@@ -232,16 +266,18 @@ class Pauses:
         self.list = load(HOME / 'paused.json', [])
         return any(x['pid'] == pid for x in self.list)
 
-    def pause(self, pid, kind, why, until):
+    def pause(self, pid, kind, why, until, expected=None):
         """-> True when something was done or would have been done"""
         name, start = name_of(pid), started(pid)
+        if not start or (expected is not None and expected != start):
+            return False
         if not self.conf['pause']:
             self.note(what='would pause', name=name, why=why)
             return True
         with self._lock():
             if any(x['pid'] == pid for x in self.list):
                 return False
-            self.list.append(dict(pid=pid, start=start, name=name, kind=kind, at=self.now(), until=until))
+            self.list.append(dict(pid=pid, start=start, name=name, kind=kind, at=self.now(), tick=time.monotonic(), until=until))
             save(HOME / 'paused.json', self.list)             # first written down, then paused
             try:
                 if start is None or started(pid) != start:
@@ -264,7 +300,8 @@ class Pauses:
                 if started(x['pid']) == x['start']:
                     try:
                         os.kill(x['pid'], signal.SIGCONT)
-                        self.note(what='goes on', name=x['name'], after_s=round(self.now() - x['at']))
+                        elapsed = time.monotonic() - x['tick'] if 'tick' in x else self.now() - x['at']
+                        self.note(what='goes on', name=x['name'], after_s=max(0, round(elapsed)))
                     except OSError:
                         pass
                 self.list.remove(x)
@@ -274,9 +311,10 @@ class Pauses:
 # ---------- guard 1: memory, every second ----------
 
 class MemoryGuard:
-    def __init__(self, conf, pauses, day, now=time.time, measure=memory, sizes=None, judge=verdict):
+    def __init__(self, conf, pauses, day, now=time.monotonic, measure=memory, sizes=None, judge=verdict):
         self.conf, self.pauses, self.day, self.now, self.measure, self.judge = conf, pauses, day, now, measure, judge
-        self.sizes = sizes or (lambda: {p: i[2] for p in pids() for i in [info(p)] if i})
+        self.sizes = (lambda: {(p, started(p)): b for p, b in sizes().items()}) if sizes else (
+            lambda: {(p, i[0]): i[2] for p in pids() for i in [info(p)] if i})
         self.room, self.mem, self.quiet, self.helped = [], [], 0, 0
 
     def danger(self):
@@ -285,17 +323,17 @@ class MemoryGuard:
         fall = (old[1] - room) / (t - old[0]) if t - old[0] >= 2 else 0
         low = self.conf['low_gb']
         if room < low:
-            return 'only %.1f GB of memory left' % room
+            return 'only %.1f GiB of memory left' % room
         if fall > .15 and room - 6 * fall < low / 2:
-            return '%.1f GB of memory left, falling %.1f GB a second' % (room, fall)
+            return '%.1f GiB of memory left, falling %.1f GiB a second' % (room, fall)
         if swap - old[2] > 16e6 and room < self.conf['calm_gb']:
             return 'macOS started to swap'
 
     def look(self):
         t = self.now()
         room, swap = self.measure()
-        if self.room:
-            self.day['swap'] += max(0, swap - self.room[-1][2])
+        if self.room and (t < self.room[-1][0] or swap < self.room[-1][2]):
+            self.room, self.mem, self.quiet = [], [], 0
         self.day['least_room'] = min(self.day['least_room'], round(room, 1))
         self.room = [x for x in self.room if t - x[0] < 30] + [(t, room, swap)]
         self.mem = [x for x in self.mem if t - x[0] < 20] + [(t, self.sizes())]
@@ -313,15 +351,22 @@ class MemoryGuard:
                 subprocess.Popen(shlex.split(self.conf['when_low']), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except (OSError, ValueError) as e:
                 self.pauses.note(what='your command failed', error=str(e)[:200])
-        old, new = self.mem[0][1], self.mem[-1][1]
-        left = []
-        for grew, pid in sorted(((m - old.get(p, 0), p) for p, m in new.items() if m - old.get(p, 0) > .4 * GB), reverse=True):
+        growth, left = [], []
+        for key, m in self.mem[-1][1].items():
+            old = m
+            for _, sizes in reversed(self.mem[:-1]):
+                if key not in sizes:
+                    break
+                old = sizes[key]
+            if key[1] and m - old > .4 * GIB:
+                growth.append((m - old, *key))
+        for grew, pid, start in sorted(growth, reverse=True):
             if self.pauses.has(pid):
                 continue
             no = self.judge(pid, self.conf)
             if no:
-                left.append('%s +%.1f GB (%s)' % (name_of(pid), grew / GB, no))
-            elif self.pauses.pause(pid, 'memory', '%s, it grew %.1f GB' % (why, grew / GB), t + 60 * self.conf['longest_pause_minutes']):
+                left.append('%s +%.1f GiB (%s)' % (name_of(pid), grew / GIB, no))
+            elif self.pauses.pause(pid, 'memory', '%s, it grew %.1f GiB' % (why, grew / GIB), t + 60 * self.conf['longest_pause_minutes'], start):
                 if not self.conf['pause']:
                     self.quiet = t + 60
                 return
@@ -336,13 +381,17 @@ class Writers:
     """look() often, take() for everything since the last take()"""
     def __init__(self):
         self.fam, self.names, self.last, self.prog, self.start, self.top = {}, {}, {}, {}, {}, 0
-        self.look(True)
         self.add, self.by = {}, {}
-        self.base = (ssd_bytes() or 0, memory()[1], time.time())
+        self.look(True)
+        self.base = self.sample()
+
+    def sample(self):
+        try:
+            return (*_ssd(), memory()[1], time.monotonic(), time.time())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None, {}, {}, 0, time.monotonic(), time.time()
 
     def look(self, first=False):
-        if first:
-            self.add, self.by = {}, {}
         now = pids()
         for p in set(self.fam) - set(now):
             del self.fam[p]
@@ -350,16 +399,18 @@ class Writers:
             self.start.pop(p, None)
         for p in now:
             i = info(p)
-            if p not in self.fam or (i and self.start.get(p) not in (None, i[0])):
+            if p not in self.fam or (i and self.start.get(p) != i[0]):
                 c = self.fam[p] = family_of(p)
                 if c is not None and (c not in self.names or first and parent(p) == 1):
                     self.names[c] = KERNEL if c == 1 else name_of(p)
                 self.start[p] = i[0] if i else None
-                self.prog[p] = i[1] if i and first else 0
+                self.prog[p] = i[1] if i else None
                 self.by.pop(p, None)
-            elif i and self.start.get(p) is None:
-                self.start[p] = i[0]
-            if i and i[1] > self.prog[p]:
+            if not i:
+                self.prog[p] = None
+            elif self.prog[p] is None:
+                self.prog[p] = i[1]
+            elif i[1] > self.prog[p]:
                 self.by[p] = self.by.get(p, 0) + i[1] - self.prog[p]
                 self.prog[p] = i[1]
         known = max([self.top] + list(self.names))
@@ -371,8 +422,8 @@ class Writers:
                 self.last.pop(c, None)
                 continue
             self.top = max(self.top, c)
-            old = self.last.get(c) or (u if first else (0, 0, 0))
-            self.last[c] = u
+            old = self.last.get(c, u)                         # a late first reading may be hours old
+            self.last[c] = tuple(map(max, old, u))
             d = [max(0, a - b) for a, b in zip(u, old)]
             if any(d):
                 e = self.add.setdefault(c, [self.names.get(c, 'short service'), 0, 0, 0])
@@ -380,65 +431,94 @@ class Writers:
                     e[i + 1] += d[i]
 
     def take(self):
-        end = (ssd_bytes() or 0, memory()[1], time.time())
-        ssd, swap, seconds = (b - a for a, b in zip(self.base, end))
-        self.base = end
+        old, files, images, swapped, began, start = self.base
+        raw, data, virtual, pages, end, at = self.base = self.sample()
+        valid = old is not None and raw is not None and raw >= old
+        if old is not None and raw is not None and raw < old:
+            self.base = old, {}, virtual, pages, end, at      # don't replay the dip on recovery
+        ssd = raw - old if valid else 0
+        swap = min(ssd, max(0, pages - swapped))
+        def delta(a, b):
+            if a.keys() == b.keys() and all(b[k] >= a[k] for k in a):
+                return sum(b.values()) - sum(a.values())
+        contents = delta(files, data) if files and pages >= swapped else None
+        image = delta(images, virtual)
+        book = max(0, ssd - swap - contents) if contents is not None else 0
+        budget = ssd - swap - book if contents is not None and image is not None else 0
+        logical = sum(v[1] for c, v in self.add.items() if c != 1)
+        # Any one family could own all the excess. Only keep what survives that possibility.
+        disputed = max(image or 0, logical - budget)
         fam, ext = {}, {}
+        if book:
+            fam[KERNEL] = book
         for c, (name, internal, external, sent) in self.add.items():
-            b = max(0, sent - swap) if c == 1 else internal
-            if b:
-                fam[name] = fam.get(name, 0) + b
+            if c != 1 and name not in (KERNEL, 'short service', 'short program', '?') and internal > disputed:
+                fam[name] = fam.get(name, 0) + internal - disputed
             if external:
                 ext[name] = ext.get(name, 0) + external
-        # macOS calls a mounted disk image "internal" wherever its file lies: no more than the drive itself counted can be true
-        for name in sorted(fam, key=lambda n: ('diskimage' not in n.lower(), -fam[n])):
-            fam[name] -= min(fam[name], max(0, sum(fam.values()) - max(0, ssd - swap)))
-        by = {p: (self.names.get(self.fam.get(p), '?'), b, self.start.get(p)) for p, b in self.by.items() if p in self.fam}
+        # What a process surely wrote. A tiny mismatch is normal, so it lowers the evidence and never cancels it.
+        doubt = disputed + max(0, swap + (contents or 0) - ssd)
+        by = {p: (self.names.get(self.fam[p]), b - doubt, self.start[p]) for p, b in self.by.items() if b > doubt and self.fam.get(p) in self.add} if budget else {}
         self.add, self.by = {}, {}
-        return dict(ssd=ssd, swap=swap, seconds=seconds, programs=fam, external=ext, by=by)
+        return dict(ssd=ssd, swap=swap, seconds=end - began if valid else 0, programs=fam, external=ext, by=by,
+                    unnamed=ssd - swap - sum(fam.values()), at=at, start=start, valid=valid)
 
 
 class WriteGuard:
-    def __init__(self, conf, pauses, now=time.time, judge=verdict):
+    def __init__(self, conf, pauses, now=time.monotonic, judge=verdict):
         self.conf, self.pauses, self.now, self.judge = conf, pauses, now, judge
         self.rows, self.hot = [], {}
 
     def minute(self, r):
-        t, limit = self.now(), self.conf['write_gb'] * 1e9
-        self.rows = [x for x in self.rows if t - x[0] < 60 * self.conf['write_minutes']] + [(t, r)]
-        rows = [x[1] for x in self.rows]
-        ssd = sum(x['ssd'] - x['swap'] for x in rows)          # swap has its own guard
-        total = {}
-        for x in rows:
+        t, limit = self.now(), self.conf['write_gb'] * GB
+        window = 60 * self.conf['write_minutes']
+        if self.rows and not 0 < t - self.rows[-1][0] <= 90:
+            self.rows, self.hot = [], {}
+        if (limit <= 0 or not 0 < r['seconds'] <= min(90, window) or not 0 <= r['swap'] <= r['ssd']
+                or 'start' in r and abs(r['at'] - r['start'] - r['seconds']) > 2
+                or sum(r['programs'].values()) > r['ssd'] - r['swap']):
+            self.rows, self.hot = [], {}
+            return
+        self.rows = [x for x in self.rows if t - x[0] + x[1]['seconds'] <= window] + [(t, r)]
+        total, by, recent = {}, {}, set()
+        for _, x in self.rows:
             for n, b in x['programs'].items():
                 total[n] = total.get(n, 0) + b
-        over = [n for n, b in total.items() if n != KERNEL and b > limit and ssd > limit and r['programs'].get(n, 0) > limit / 60]
-        self.hot = {n: self.hot.get(n, 0) + 1 for n in over}
-        for n in over:
-            if self.hot[n] >= 2:                                # two minutes in a row
-                self.hot[n] = -int(self.conf['write_minutes'])
-                self.act(n, total[n], rows, limit)
-
-    def act(self, family, wrote, rows, limit):
-        outside = sum(x['external'].get(family, 0) for x in rows)
-        by = {}
-        for x in rows:
+            claims = {}
+            for n, b, *_ in x['by'].values():
+                claims[n] = claims.get(n, 0) + b
             for p, entry in x['by'].items():
-                f, b, *s = entry
-                if f == family:
-                    k = (p, s[0] if s else None)
-                    by[k] = by.get(k, 0) + b
-        why = 'it wrote %.1f GB to the internal SSD in %d minutes' % (wrote / 1e9, self.conf['write_minutes'])
-        # one counter per program for all drives: what external drives can explain is no proof
-        big = sorted(((b - outside, p) for (p, s), b in by.items() if b - outside > .3 * wrote and (st := started(p)) and (s is None or st == s) and not self.pauses.has(p)), reverse=True)[:3]
-        if not big:
-            self.pauses.note(what='left alone', why=why, programs=[family + ' (no single program that surely did it)'])
-        for _, p in big:
-            no = self.judge(p, self.conf)
-            if no:
-                self.pauses.note(what='left alone', why=why, programs=['%s (%s)' % (name_of(p), no)])
-            else:
-                self.pauses.pause(p, 'writes', why, self.now() + 60 * self.conf['write_minutes'])
+                if len(entry) != 3 or not entry[2]:
+                    continue
+                n, b, start = entry
+                # A PID counter covers every drive. Subtract external writes in the same interval.
+                disputed = max(x['external'].get(n, 0), claims[n] - x['programs'].get(n, 0))
+                own = max(0, b - disputed)
+                key = (n, p, start)
+                by[key] = by.get(key, 0) + own
+                if x is r and own > limit / 60:
+                    recent.add(key)
+        hot = {}
+        for n, wrote in total.items():
+            if n == KERNEL or wrote <= limit or r['programs'].get(n, 0) <= limit / 60:
+                continue
+            big = sorted(((by[k], k) for k in recent if k[0] == n and by[k] > limit and started(k[1]) == k[2]), reverse=True)[:3]
+            for b, key in big or [(wrote, (n, None, None))]:
+                hot[key] = self.hot.get(key, 0) + 1
+                if hot[key] < 2:                               # two readings for the same process
+                    continue
+                hot[key] = -int(self.conf['write_minutes'])
+                _, p, start = key
+                if not p:
+                    self.pauses.note(what='left alone', why='no single confirmed writer', programs=[n])
+                elif not self.pauses.has(p):
+                    why = 'it wrote an estimated %.1f GB to the internal SSD in %g minutes' % (b / GB, self.conf['write_minutes'])
+                    no = self.judge(p, self.conf)
+                    if no:
+                        self.pauses.note(what='left alone', why=why, programs=['%s (%s)' % (name_of(p), no)])
+                    else:
+                        self.pauses.pause(p, 'writes', why, t + window, start)
+        self.hot = hot
 
 
 # ---------- watcher and command line ----------
@@ -446,8 +526,7 @@ class WriteGuard:
 def plugged():
     """every real drive now: its counter starts at zero when it is plugged in"""
     out = []
-    text = subprocess.run(['/usr/sbin/ioreg', '-r', '-c', 'IOBlockStorageDevice', '-d', '3', '-l', '-w0'], capture_output=True, text=True, timeout=30).stdout
-    for b in re.split(r'\n(?=\+-o )', text):
+    for b in _drives(3):
         def g(k):
             return (re.search(k, b) or [0, ''])[1].strip()
         disk, wrote = g(r'"BSD Name" = "(disk\d+)"'), g(r'Bytes \(Write\)"=(\d+)')
@@ -458,8 +537,16 @@ def plugged():
         except OSError:
             continue
         model = g(r'"Product Name"="([^"]*)') or 'Drive'
-        out.append(dict(id=hashlib.sha1((g(r'"Serial Number"="([^"]*)') or model).encode()).hexdigest()[:8], disk=disk, model=model,
+        media = g(r'<class IOMedia, id (\w+)')
+        serial = g(r'"Serial Number"="([^"]*)')
+        out.append(dict(id=serial or model, disk=disk, model=model, media=media,
                         internal=g(r'Interconnect Location"="([^"]*)') == 'Internal', since=since, wrote=int(wrote)))
+    keys = [d['id'] for d in out]
+    for d in out:
+        key = d['id']
+        if keys.count(key) > 1:                                # twins without a serial: told apart only while they stay plugged in
+            key = '%(model)s/%(disk)s/%(media)s/%(since)s' % d
+        d['id'] = hashlib.sha1(key.encode()).hexdigest()[:8]
     return out
 
 
@@ -489,39 +576,75 @@ def lifetime(disk):
         return None, None
 
 
+def today_part(start, end):
+    """Fraction after local midnight. A local day need not last 24 hours."""
+    midnight = time.mktime((*time.localtime(end)[:3], 0, 0, 0, 0, 0, -1))
+    return min(1, (end - midnight) / (end - start)) if end > start else 0
+
+
+def drive_entry(e):
+    if not isinstance(e, dict):
+        return False
+    for k in ('at', 'asked', 'life', 'high', 'worn'):
+        if k in e and not (k == 'worn' and e[k] is None) and (type(e[k]) is not int or e[k] < 0):
+            del e[k]
+    return (isinstance(e.get('model'), str) and isinstance(e.get('day'), str)
+            and isinstance(e.get('internal'), bool) and isinstance(e.get('connected'), bool)
+            and isinstance(e.get('name', ''), str)
+            and all(type(e.get(k)) is int and e[k] >= 0 for k in ('first', 'since', 'counter', 'counted', 'today'))
+            and e['today'] <= e['counted'] and e['first'] < 253402300800)
+
+
 def log_drives(read=plugged, name=volume, life=lifetime, now=time.time):
     """drives.json: one entry per drive, written only when there is something new to see"""
     HOME.mkdir(parents=True, exist_ok=True)
     with open(HOME / 'drives.lock', 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        old, t = load(HOME / 'drives.json', {}), now()
+        old = load(HOME / 'drives.json', {})
+        previous = old.get('drives')
+        if not isinstance(previous, dict):
+            previous = {}
+        drives = {k: dict(e) for k, e in previous.items() if drive_entry(e)}
+        rows, t = list(read()), int(now())                    # after the counters, before slow name and SMART queries
+        last = old.get('at')
+        if type(last) is not int or last < 0:
+            last = 0
         today = time.strftime('%Y-%m-%d', time.localtime(t))
-        drives, here, news = {k: dict(v) for k, v in old.get('drives', {}).items()}, set(), t - old.get('at', 0) >= 300
-        for d in read():
+        here, news = set(), not 0 <= t - last < 300 or len(drives) != len(previous)
+        for d in rows:
             new = d['id'] not in drives
-            e = drives.setdefault(d['id'], dict(model=d['model'], internal=d['internal'], first=round(t), counted=0, day=today, today=0, counter=d['wrote'], since=d['since']))
+            e = drives.setdefault(d['id'], dict(model=d['model'], internal=d['internal'], first=t, counted=0, day=today, today=0, counter=d['wrote'], since=d['since']))
             here.add(d['id'])
-            again = abs(e['since'] - d['since']) > 5 or d['wrote'] < e['counter']      # plugged in again, or the Mac started again
-            grew = d['wrote'] - (0 if again else e['counter'])
+            media = d.get('media', '')
+            again = e['since'] != d['since'] or e.get('media', media) != media
+            high = 0 if again else max(e['counter'], e.get('high', 0))
+            grew = max(0, d['wrote'] - high)                   # a dip alone is not a new attachment
+            start = e.get('at', last)
+            if again:
+                start = max(start, d['since'])
+            amount = grew if start == t or start > t and e['day'] == today else round(grew * today_part(start, t))
             if e['day'] != today:
                 e.update(day=today, today=0)
                 news = True
-            e.update(counter=d['wrote'], since=d['since'], counted=e['counted'] + grew, today=e['today'] + grew)
+            news = news or new or again or not e.get('connected') or grew >= 5e7 or d['wrote'] < e['counter']
+            e.update(at=t, media=media, connected=True, counter=d['wrote'], high=max(high, d['wrote']),
+                     since=d['since'], counted=e['counted'] + grew, today=e['today'] + amount)
             if not e.get('name'):
                 e['name'] = 'Internal' if d['internal'] else name(d['disk'])
-            if new or again or t - e.get('asked', 0) >= 3600:
-                total, worn = life(d['disk'])
-                e['asked'] = round(t)
-                if total:
-                    e.update(life=total, worn=worn)
-            elif e.get('life'):
+            if 'life' in e:
                 e['life'] += grew
-            news = news or new or again or not e.get('connected') or e['counted'] - old['drives'][d['id']]['counted'] >= 5e7
-            e['connected'] = True
+            if new or again or not 0 <= t - e.get('asked', 0) < 3600:
+                e['asked'], news = int(now()), True
+                total, worn = life(d['disk'])
+                if type(total) is int and total >= 0:
+                    e.update(life=total, worn=worn)
         for k, e in drives.items():
+            if e['day'] != today:
+                e.update(day=today, today=0)
+                news = True
             if k not in here and e.get('connected'):
                 e['connected'], news = False, True
-        data = dict(at=round(t), drives=drives)
+        data = dict(old, at=t, drives=drives)
         if news:
             save(HOME / 'drives.json', data)
         return data
@@ -529,18 +652,48 @@ def log_drives(read=plugged, name=volume, life=lifetime, now=time.time):
 
 def new_day(day):
     d = load(HOME / 'days' / (day + '.json'), {})
-    return dict(dict(day=day, ssd=0, swap=0, least_room=9999, seconds=0, programs={}), **d)
+    d = dict(dict(day=day, ssd=0, swap=0, least_room=9999, seconds=0, programs={}), **d)
+    d['ssd'] = max(0, d['ssd'])
+    d['swap'] = min(d['ssd'], max(0, d['swap']))
+    if 'unnamed' not in d:                                    # the old kernel estimate cannot be recovered
+        d['programs'].pop(KERNEL, None)
+    if sum(d['programs'].values()) > d['ssd'] - d['swap']:
+        d['programs'] = {}
+    d['unnamed'] = d['ssd'] - d['swap'] - sum(d['programs'].values())
+    return d
 
 
 def add(day, r):
-    day['ssd'] += r['ssd']
-    day['seconds'] += r['seconds']
-    for n, b in r['programs'].items():
+    ssd, swap, seconds, names = r['ssd'], r['swap'], r['seconds'], r['programs']
+    date = time.strftime('%Y-%m-%d', time.localtime(r['at'])) if 'at' in r else day['day']
+    if date != day['day']:
+        f = today_part(r['start'], r['at'])
+        # Round running totals so neither side loses a byte, even with many small names.
+        used = 0
+        def earlier(b):
+            nonlocal used
+            used += b
+            return b - (round(used * f) - round((used - b) * f))
+        sw = earlier(swap)
+        before = {n: earlier(b) for n, b in names.items()}
+        written = ssd - round(ssd * f)
+        add(day, dict(ssd=written, swap=sw, seconds=seconds * (1 - f), programs=before))
+        keep(day)
+        day.clear()
+        day.update(new_day(date))
+        ssd, swap, seconds = ssd - written, swap - sw, seconds * f
+        names = {n: b - before[n] for n, b in names.items()}
+    day['ssd'] += ssd
+    day['swap'] += swap
+    day['seconds'] += seconds
+    for n, b in names.items():
         day['programs'][n] = day['programs'].get(n, 0) + b
+    day['unnamed'] += ssd - swap - sum(names.values())
 
 
 def keep(day):
     d = dict(day, programs=dict(sorted(((n, round(b)) for n, b in day['programs'].items() if b > 1e6), key=lambda x: -x[1])[:40]))
+    d['unnamed'] = d['ssd'] - d['swap'] - sum(d['programs'].values())
     save(HOME / 'days' / (day['day'] + '.json'), d)
     for old in sorted((HOME / 'days').glob('*.json'))[:-90]:
         old.unlink()
@@ -552,6 +705,7 @@ def watch(seconds=None, minute=60, judge=verdict):
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        lock.close()
         sys.exit('WriteBrake is already running.')
     stop = []
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -561,17 +715,17 @@ def watch(seconds=None, minute=60, judge=verdict):
     pauses.resume()                                            # left over from a crash
     day = new_day(time.strftime('%Y-%m-%d'))
     memory_guard, writers, write_guard = MemoryGuard(conf, pauses, day, judge=judge), Writers(), WriteGuard(conf, pauses, judge=judge)
-    began = last = saved = time.time()
+    began = last = saved = time.monotonic()
     n = 0
     try:
-        while not stop and (seconds is None or time.time() - began < seconds):
-            t = time.time()
+        while not stop and (seconds is None or time.monotonic() - began < seconds):
+            t = time.monotonic()
             n += 1
             try:
-                memory_guard.look()
-                if n % 2 == 0:
+                due = t - last >= minute or day['day'] != time.strftime('%Y-%m-%d')
+                if n % 2 == 0 or due:
                     writers.look()
-                if t - last >= minute:
+                if due:
                     last = t
                     fresh = settings()
                     if conf['pause'] and not fresh['pause']:
@@ -579,22 +733,24 @@ def watch(seconds=None, minute=60, judge=verdict):
                     conf.update(fresh)
                     r = writers.take()
                     add(day, r)
-                    log_drives()
                     write_guard.minute(r)
-                    if day['day'] != time.strftime('%Y-%m-%d'):
-                        keep(day)
-                        day = memory_guard.day = new_day(time.strftime('%Y-%m-%d'))
+                memory_guard.look()
+                if due or n == 1:
+                    log_drives()
                 if t - saved >= 300:
                     saved = t
                     keep(day)
             except (OSError, ValueError, subprocess.SubprocessError) as e:
                 pauses.note(what='error', error=repr(e)[:300])
                 time.sleep(5)
-            time.sleep(max(.1, 1 - (time.time() - t)))
+            time.sleep(max(.1, 1 - (time.monotonic() - t)))
     finally:
-        pauses.resume()                                        # nothing stays paused without a watcher
-        add(day, writers.take())
-        keep(day)
+        with lock:
+            pauses.resume()                                    # nothing stays paused without a watcher
+            writers.look()
+            add(day, writers.take())
+            keep(day)
+            log_drives()
 
 
 def running():
@@ -609,13 +765,20 @@ def running():
 
 
 def size(b):
-    return '%.2f TB' % (b / 1e12) if b >= 1e12 else '%.1f GB' % (b / 1e9) if b >= 1e9 else '%.0f MB' % (b / 1e6)
+    return '%.2f TB' % (b / 1e12) if b >= 1e12 else '%.1f GB' % (b / GB) if b >= GB else '%.0f MB' % (b / 1e6)
 
 
-def table(programs, limit=12):
-    rows = [(n, b) for n, b in sorted(programs.items(), key=lambda x: -x[1]) if b >= 5e5][:limit]
+def table(d, when, room, limit=12):
+    rows = [(n, b) for n, b in sorted(d['programs'].items(), key=lambda x: -x[1]) if b >= 5e5][:limit]
+    unit, word = (GB, 'GB') if d['ssd'] >= GB else (1e6, 'MB')
+
+    def amount(b):
+        return '%.1f %s' % (b / unit, word)
+    rest = d['ssd'] - d['swap'] - sum(b for _, b in rows)
+    print('%s to the internal SSD %s, %s of it swap, %s without a name. %s\n' %
+          (amount(d['ssd']), when, amount(d['swap']), amount(rest), room))
     for n, b in rows:
-        print('%10s  %s' % (size(b), n))
+        print('%10s  %s' % (amount(b), n))
     if not rows:
         print('  nothing worth naming')
 
@@ -631,24 +794,29 @@ def main(argv):
     elif do == 'now':
         seconds = max(2, min(600, int(argv[1]))) if len(argv) > 1 else 10
         w = Writers()
-        end = time.time() + seconds
-        while time.time() < end:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
             time.sleep(1)
             w.look()
         r = w.take()
-        print('%s to the internal SSD in %.0f s, %s of it swap. Room before swap: %.1f GB\n' % (size(r['ssd']), r['seconds'], size(r['swap']), memory()[0]))
-        table(r['programs'])
+        if not r.get('valid', True):
+            sys.exit('No reliable internal SSD counter for this interval.')
+        table(r, 'in %.0f s' % r['seconds'], 'Room before swap: %.1f GiB' % memory()[0])
     elif do == 'today':
-        f = HOME / 'days' / time.strftime('%Y-%m-%d.json')
-        d = load(f, {})
-        if not d:
+        d = new_day(time.strftime('%Y-%m-%d'))
+        if not d['seconds']:
             sys.exit('No numbers yet. Start the watcher: brew services start writebrake')
-        print('%s to the internal SSD today, %s of it swap. Least room: %.1f GB. Watched %.1f h\n' % (size(d['ssd']), size(d['swap']), d['least_room'], d['seconds'] / 3600))
-        table(d['programs'])
+        room = '%.1f GiB' % d['least_room'] if d['least_room'] != 9999 else 'unknown'
+        table(d, 'today', 'Least room: %s. Watched %.1f h' % (room, d['seconds'] / 3600))
     elif do == 'drives':
-        for e in sorted(log_drives()['drives'].values(), key=lambda e: (not e['internal'], not e['connected'], e.get('name') or e['model'])):
-            whole = '%s in its life' % size(e['life']) if e.get('life') else '%s since %s' % (size(e['counted']), time.strftime('%d %b %Y', time.localtime(e['first'])))
-            print('%-14s %9s today  %s%s%s' % (e.get('name') or e['model'], size(e['today'] if e['day'] == time.strftime('%Y-%m-%d') else 0), whole,
+        drives = log_drives()['drives']
+        labels = {k: e.get('name') or e['model'] for k, e in drives.items()}
+        for k in sorted(drives, key=lambda k: (not drives[k]['internal'], not drives[k]['connected'], labels[k])):
+            e, label = drives[k], labels[k]
+            if list(labels.values()).count(label) > 1:
+                label += ' (%s)' % k
+            whole = '%s in its life' % size(e['life']) if 'life' in e else '%s since %s' % (size(e['counted']), time.strftime('%d %b %Y', time.localtime(e['first'])))
+            print('%-14s %9s today  %s%s%s' % (label, size(e['today']), whole,
                                               ', %d%% worn' % e['worn'] if e.get('worn') is not None else '', '' if e['connected'] else ', not connected'))
     elif do in ('on', 'off'):
         s = load(HOME / 'settings.json', {})
@@ -662,7 +830,7 @@ def main(argv):
         print(HOME / 'settings.json')
         print(json.dumps(settings(), indent=2))
     elif do == 'status':
-        print('%s, %s. Room before swap: %.1f GB' % ('Running' if running() else 'Not running', 'pauses programs' if settings()['pause'] else 'only watches', memory()[0]))
+        print('%s, %s. Room before swap: %.1f GiB' % ('Running' if running() else 'Not running', 'pauses programs' if settings()['pause'] else 'only watches', memory()[0]))
         for x in load(HOME / 'paused.json', []):
             print('  paused: ' + x['name'])
         log = HOME / 'events.jsonl'
