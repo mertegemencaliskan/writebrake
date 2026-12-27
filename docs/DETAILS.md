@@ -42,6 +42,17 @@ WriteBrake did not do this alone. Its numbers showed which of our own programs w
 { "pause": true, "when_low": "ollama stop gemma3" }
 ```
 
+## Naming the culprit
+
+Under a large writer, `now` and `today` list the program inside it and the folder on the internal SSD, for example:
+
+```
+   20.6 GB  backup.py
+         about 20.5 GB  cp → ~/Library/CloudStorage/OneDrive-Personal/Backups
+```
+
+It looks every two seconds at the files open for writing, so a file that is written and closed in between shows the program without its folder. Folder names stay on your Mac, in the `days` folder. File names and arguments are never saved.
+
 ## Drives
 
 `drives.json` lists every drive, internal and external. [Jarvis Switch](https://github.com/mertegemencaliskan/jarvis-switch) shows it in the menu bar and on the phone. The whole-life total comes from the drive itself and needs `brew install smartmontools`; many USB cases do not pass it on, then WriteBrake counts from the first day it saw the drive.

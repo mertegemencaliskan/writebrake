@@ -2,7 +2,7 @@
 Only programs started by these tests are ever paused. The writer sends at most 32 MB."""
 import contextlib, importlib.machinery, importlib.util, io, json, os, signal, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 scratch = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
 HOME = scratch.name
@@ -492,6 +492,41 @@ class Real(unittest.TestCase):
             if (folder / 'x').exists():
                 (folder / 'x').unlink()
             folder.rmdir()
+
+
+class Culprit(Base):
+    def test_family_is_named_after_who_started_it(self):
+        up = {30: 20, 20: 10, 10: 1}
+        with patch.object(wb, 'parent', up.get), patch.object(wb, 'family_of', lambda p: 5):
+            self.assertEqual(wb.leader(30, 5), 10)
+        with patch.object(wb, 'parent', up.get), patch.object(wb, 'family_of', lambda p: 5 if p > 10 else 4):
+            self.assertEqual(wb.leader(30, 5), 20)
+
+    def test_folder_of_a_real_writer(self):
+        internal = Path(tempfile.mkdtemp(dir='/private/tmp'))
+        self.addCleanup(lambda: [(internal / 'x').unlink(missing_ok=True), internal.rmdir()])
+        p = self.program('import time; a = open(%r); f = open(%r, "wb"); f.write(b"x" * 9999); f.flush(); time.sleep(60)' % (TOOL, str(internal / 'x')))
+        end = time.time() + 10
+        while not wb.writing_to(p.pid) and time.time() < end:
+            time.sleep(.1)
+        self.assertEqual(wb.writing_to(p.pid), str(internal))
+        with patch.object(wb.os, 'stat', return_value=Mock(st_dev=-1)):      # the same file, on another drive
+            self.assertEqual(wb.writing_to(p.pid), '')
+            os.truncate(internal / 'x', 20_000_000)
+            self.assertIsNone(wb.writing_to(p.pid))
+        self.assertEqual(wb.writing_to(self.p.pid), '')
+
+    def test_day_and_table_name_the_culprit(self):
+        day = wb.new_day('2026-01-01')
+        r = dict(ssd=6 * GB, swap=0, seconds=60, programs={'backup.py': 6 * GB}, where={'backup.py': {'cp → ~/Cloud': 5 * GB}})
+        wb.add(day, r)
+        wb.add(day, r)
+        wb.keep(day)
+        day = wb.new_day('2026-01-01') | wb.load(wb.HOME / 'days/2026-01-01.json', {})
+        self.assertEqual(day['where'], {'backup.py': {'cp → ~/Cloud': 10 * GB}})
+        with patch('sys.stdout', new_callable=io.StringIO) as out:
+            wb.table(day, 'today', '')
+        self.assertIn('about 10.0 GB  cp → ~/Cloud', out.getvalue())
 
 
 class DriveLog(unittest.TestCase):

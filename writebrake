@@ -18,7 +18,7 @@ What the numbers can and cannot tell: docs/DETAILS.md
 import ctypes, fcntl, hashlib, json, os, plistlib, re, shlex, shutil, signal, struct, subprocess, sys, time
 from pathlib import Path
 
-VERSION = '0.1.0'
+VERSION = '0.2.0'
 HOME = Path(os.environ.get('WRITEBRAKE_HOME') or Path.home() / 'Library/Application Support/WriteBrake')
 GB, GIB, PAGE = 10 ** 9, 2 ** 30, os.sysconf('SC_PAGE_SIZE')
 KERNEL = 'macOS itself (file system)'
@@ -70,6 +70,28 @@ def family_of(pid):
     return struct.unpack_from('<Q', b.raw)[0] if libproc.proc_pidinfo(pid, 20, ctypes.c_uint64(0), b, 40) > 0 else None
 
 
+def leader(pid, family):
+    """the program that started the others of its family, so a helper never gives the family its name"""
+    while (up := parent(pid)) > 1 and family_of(up) == family:
+        pid = up
+    return pid
+
+
+def writing_to(pid):
+    """the folder of the biggest file a program has open for writing: '' when none is open, None when it is on another drive"""
+    b, ssd = ctypes.create_string_buffer(65536), os.stat('/System/Volumes/Data').st_dev
+    best = -1, '', ssd
+    n = max(0, libproc.proc_pidinfo(pid, 1, ctypes.c_uint64(0), b, len(b)))
+    for fd, kind in struct.iter_unpack('<iI', b.raw[:n]):
+        v = ctypes.create_string_buffer(1200)
+        if kind == 1 and libproc.proc_pidfdinfo(pid, fd, 2, v, 1200) == 1200 and v.raw[0] & 2:      # a file, open for writing
+            size, path = struct.unpack_from('<q', v.raw, 112)[0], v.raw[176:].split(b'\0')[0].decode('utf8', 'replace')
+            drive = struct.unpack_from('<i', v.raw, 24)[0]
+            if path[:5] != '/dev/' and (drive == ssd or size > 10e6):      # a small log on another drive proves nothing
+                best = max(best, (size, os.path.dirname(path), drive))
+    return best[1].replace(str(Path.home()), '~') if best[2] == ssd else None
+
+
 def family_usage(family):
     """(internal, external, sent to any drive) in bytes since it started; also counts helpers that have ended"""
     u = (ctypes.c_uint64 * 80)()
@@ -106,7 +128,7 @@ def name_of(pid):
         for i, a in enumerate(args):
             if a == '-m' and i + 1 < len(args):
                 return 'python -m ' + args[i + 1][:40]
-            if a in ('-c', '-e'):
+            if a in ('-', '-c', '-e'):
                 break
             if not a.startswith('-'):
                 return os.path.basename(a)[:50] or base
@@ -381,7 +403,7 @@ class Writers:
     """look() often, take() for everything since the last take()"""
     def __init__(self):
         self.fam, self.names, self.last, self.prog, self.start, self.top = {}, {}, {}, {}, {}, 0
-        self.add, self.by = {}, {}
+        self.add, self.by, self.where = {}, {}, {}
         self.look(True)
         self.base = self.sample()
 
@@ -402,7 +424,7 @@ class Writers:
             if p not in self.fam or (i and self.start.get(p) != i[0]):
                 c = self.fam[p] = family_of(p)
                 if c is not None and (c not in self.names or first and parent(p) == 1):
-                    self.names[c] = KERNEL if c == 1 else name_of(p)
+                    self.names[c] = KERNEL if c == 1 else name_of(leader(p, c))
                 self.start[p] = i[0] if i else None
                 self.prog[p] = i[1] if i else None
                 self.by.pop(p, None)
@@ -412,6 +434,9 @@ class Writers:
                 self.prog[p] = i[1]
             elif i[1] > self.prog[p]:
                 self.by[p] = self.by.get(p, 0) + i[1] - self.prog[p]
+                if i[1] - self.prog[p] > 10e6 and (folder := writing_to(p)) is not None:
+                    key = self.fam[p], name_of(p) + (' → ' + folder if folder else '')
+                    self.where[key] = self.where.get(key, 0) + i[1] - self.prog[p]
                 self.prog[p] = i[1]
         known = max([self.top] + list(self.names))
         # the first look takes every family, sleeping ones too: their old total is where we start, never news
@@ -459,8 +484,13 @@ class Writers:
         # What a process surely wrote. A tiny mismatch is normal, so it lowers the evidence and never cancels it.
         doubt = disputed + max(0, swap + (contents or 0) - ssd)
         by = {p: (self.names.get(self.fam[p]), b - doubt, self.start[p]) for p, b in self.by.items() if b > doubt and self.fam.get(p) in self.add} if budget else {}
-        self.add, self.by = {}, {}
-        return dict(ssd=ssd, swap=swap, seconds=end - began if valid else 0, programs=fam, external=ext, by=by,
+        where = {}
+        for (c, what), b in self.where.items():
+            n = self.names.get(c)
+            if n in fam:                                       # never more than the family surely wrote
+                where.setdefault(n, {})[what] = min(fam[n], where.get(n, {}).get(what, 0) + b)
+        self.add, self.by, self.where = {}, {}, {}
+        return dict(ssd=ssd, swap=swap, seconds=end - began if valid else 0, programs=fam, external=ext, by=by, where=where,
                     unnamed=ssd - swap - sum(fam.values()), at=at, start=start, valid=valid)
 
 
@@ -652,7 +682,7 @@ def log_drives(read=plugged, name=volume, life=lifetime, now=time.time):
 
 def new_day(day):
     d = load(HOME / 'days' / (day + '.json'), {})
-    d = dict(dict(day=day, ssd=0, swap=0, least_room=9999, seconds=0, programs={}), **d)
+    d = dict(dict(day=day, ssd=0, swap=0, least_room=9999, seconds=0, programs={}, where={}), **d)
     d['ssd'] = max(0, d['ssd'])
     d['swap'] = min(d['ssd'], max(0, d['swap']))
     if 'unnamed' not in d:                                    # the old kernel estimate cannot be recovered
@@ -689,11 +719,15 @@ def add(day, r):
     for n, b in names.items():
         day['programs'][n] = day['programs'].get(n, 0) + b
     day['unnamed'] += ssd - swap - sum(names.values())
+    for n, parts in r.get('where', {}).items():                # the minute around midnight counts for the new day
+        for what, b in parts.items():
+            day['where'].setdefault(n, {})[what] = day['where'].get(n, {}).get(what, 0) + b
 
 
 def keep(day):
     d = dict(day, programs=dict(sorted(((n, round(b)) for n, b in day['programs'].items() if b > 1e6), key=lambda x: -x[1])[:40]))
     d['unnamed'] = d['ssd'] - d['swap'] - sum(d['programs'].values())
+    d['where'] = {n: dict(sorted(((w, round(b)) for w, b in x.items()), key=lambda y: -y[1])[:10]) for n, x in day.get('where', {}).items() if n in d['programs']}
     save(HOME / 'days' / (day['day'] + '.json'), d)
     for old in sorted((HOME / 'days').glob('*.json'))[:-90]:
         old.unlink()
@@ -779,6 +813,9 @@ def table(d, when, room, limit=12):
           (amount(d['ssd']), when, amount(d['swap']), amount(rest), room))
     for n, b in rows:
         print('%10s  %s' % (amount(b), n))
+        for what, part in sorted(d.get('where', {}).get(n, {}).items(), key=lambda x: -x[1])[:3]:
+            if part >= b / 20 and what != n:
+                print('%22s  %s' % ('about ' + amount(part), what))
     if not rows:
         print('  nothing worth naming')
 
