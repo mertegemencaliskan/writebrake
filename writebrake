@@ -6,6 +6,7 @@ It never ends a program, needs no admin rights and sends nothing anywhere.
 
   writebrake now [SECONDS]   who writes to the internal SSD right now (default 10 seconds)
   writebrake today           today's writes per program, swap and least free memory
+  writebrake budget          how much a day the internal SSD can take to last for years, and where today stands
   writebrake drives          every drive: written today and in its whole life
   writebrake status          is it running, what is paused, last events
   writebrake on | off        pause programs | only watch (how it starts)
@@ -18,7 +19,7 @@ What the numbers can and cannot tell: docs/DETAILS.md
 import ctypes, fcntl, hashlib, json, os, plistlib, re, shlex, shutil, signal, struct, subprocess, sys, time
 from pathlib import Path
 
-VERSION = '0.2.0'
+VERSION = '0.3.0'
 HOME = Path(os.environ.get('WRITEBRAKE_HOME') or Path.home() / 'Library/Application Support/WriteBrake')
 GB, GIB, PAGE = 10 ** 9, 2 ** 30, os.sysconf('SC_PAGE_SIZE')
 KERNEL = 'macOS itself (file system)'
@@ -29,6 +30,8 @@ SETTINGS = dict(
     write_gb=2.0,            # writes: act when one program wrote this much ...
     write_minutes=10,        # ... to the internal SSD within this time, and pause it this long
     longest_pause_minutes=15,
+    years=10,                # how long the internal SSD should last, counted from the first day WriteBrake saw it
+    downloads=[],            # extra names of programs or folders whose writes are downloads and raise today's limit
     may_pause=[],            # extra program names you allow, for example ["llama-server"]
     never_pause=[],          # program names to leave alone
     when_low='',             # a command of yours for low memory, for example "ollama stop gemma3"
@@ -337,7 +340,7 @@ class MemoryGuard:
         self.conf, self.pauses, self.day, self.now, self.measure, self.judge = conf, pauses, day, now, measure, judge
         self.sizes = (lambda: {(p, started(p)): b for p, b in sizes().items()}) if sizes else (
             lambda: {(p, i[0]): i[2] for p in pids() for i in [info(p)] if i})
-        self.room, self.mem, self.quiet, self.helped = [], [], 0, 0
+        self.room, self.mem, self.quiet, self.helped, self.squeezed = [], [], 0, 0, 0
 
     def danger(self):
         t, room, swap = self.room[-1]
@@ -356,6 +359,10 @@ class MemoryGuard:
         room, swap = self.measure()
         if self.room and (t < self.room[-1][0] or swap < self.room[-1][2]):
             self.room, self.mem, self.quiet = [], [], 0
+        if room >= self.conf['calm_gb']:
+            self.squeezed = 0
+        elif self.room:
+            self.squeezed += swap - self.room[-1][2]           # a quiet second does not erase it
         self.day['least_room'] = min(self.day['least_room'], round(room, 1))
         self.room = [x for x in self.room if t - x[0] < 30] + [(t, room, swap)]
         self.mem = [x for x in self.mem if t - x[0] < 20] + [(t, self.sizes())]
@@ -392,9 +399,67 @@ class MemoryGuard:
                 if not self.conf['pause']:
                     self.quiet = t + 60
                 return
+        if self.squeezed > 3e9:                                # what is loaded does not fit, and macOS keeps swapping
+            large = []
+            for m, pid, start in sorted(((m, *key) for key, m in self.mem[-1][1].items() if m > 2 * GIB and key[1]), reverse=True):
+                if self.pauses.has(pid):
+                    continue
+                no = self.judge(pid, self.conf)
+                if no:
+                    large.append('%s %.1f GiB (%s)' % (name_of(pid), m / GIB, no))
+                elif self.pauses.pause(pid, 'memory', 'macOS keeps swapping, it holds %.1f GiB' % (m / GIB), t + 60 * self.conf['longest_pause_minutes'], start):
+                    self.squeezed = 0
+                    return
+            self.squeezed = 0
+            if large:
+                self.pauses.tell('macOS keeps swapping to the SSD. Quit one of these: ' + ', '.join(large[:3]))
+            left += large
         if left:
             self.quiet = t + 60
             self.pauses.note(what='left alone', why=why, programs=left[:5])
+
+
+# ---------- the day's budget ----------
+
+RATED_TB = 600               # what makers of 1 TB consumer drives usually promise; Apple publishes no number. We plan with half.
+FETCH = re.compile(r'(?:^|[ /])(?:curl|wget|aria2c|yt-dlp|brew|hf|huggingface-cli|softwareupdated|mobileassetd|nsurlsessiond|installd|storedownloadd|appstoreagent)$'
+                   r'|/Downloads(?:/|$)|/Library/Updates|/Caches/Homebrew|/huggingface/', re.I)
+
+
+def day_limits(size, life, days):
+    """(normal day, most on any day) in bytes, for a drive of this size with this much written and this many days to go.
+    A normal day gets 80 % of the even pace, the rest is saved for downloads. Even the most, every day, stays within the usual promise."""
+    pace = max(size * RATED_TB / 2 - life, size * 10) / max(days, 365)
+    return .8 * pace, 2 * pace
+
+
+def downloaded(programs, where, more=()):
+    """bytes of today's writes that were downloads, by program or by folder, never more than the program wrote"""
+    hit = lambda n: FETCH.search(n) or any(m in n for m in more)
+    return sum(b if hit(n) else min(b, sum(x for what, x in where.get(n, {}).items() if any(map(hit, what.split(' \u2192 ')))))
+               for n, b in programs.items())
+
+
+def budget(day, conf, now=time.time):
+    """what the internal SSD may take today; None before it was seen"""
+    e = next((e for e in load(HOME / 'drives.json', {}).get('drives', {}).values() if e.get('internal') and e.get('connected')), None)
+    if not e:
+        return None
+    v = os.statvfs('/')
+    end = e['first'] + conf['years'] * 365.25 * 86400
+    normal, most = day_limits(v.f_blocks * v.f_frsize, e.get('life', e['counted']), (end - now()) / 86400)
+    got = downloaded(day['programs'], day.get('where', {}), conf['downloads'])
+    return dict(normal=normal, most=most, downloads=got, limit=min(most, normal + got), end=end, life=e.get('life'), worn=e.get('worn'))
+
+
+def over_budget(day, conf, pauses):
+    """one line a day, with the names"""
+    b = budget(day, conf)
+    if b and day['ssd'] > b['limit'] and not day.get('told'):
+        day['told'] = True
+        names = ['%s %s' % (n, size(x)) for n, x in sorted([*day['programs'].items(), ('swap', day['swap'])], key=lambda x: -x[1])[:3]]
+        pauses.note(what='over the day limit', why='%s of %s' % (size(day['ssd']), size(b['limit'])), programs=names)
+        pauses.tell('%s written today, the limit is %s. Most: %s' % (size(day['ssd']), size(b['limit']), ', '.join(names)))
 
 
 # ---------- guard 2: writes, every two seconds ----------
@@ -768,6 +833,7 @@ def watch(seconds=None, minute=60, judge=verdict):
                     r = writers.take()
                     add(day, r)
                     write_guard.minute(r)
+                    over_budget(day, conf, pauses)
                 memory_guard.look()
                 if due or n == 1:
                     log_drives()
@@ -845,6 +911,15 @@ def main(argv):
             sys.exit('No numbers yet. Start the watcher: brew services start writebrake')
         room = '%.1f GiB' % d['least_room'] if d['least_room'] != 9999 else 'unknown'
         table(d, 'today', 'Least room: %s. Watched %.1f h' % (room, d['seconds'] / 3600))
+    elif do == 'budget':
+        log_drives()
+        d = new_day(time.strftime('%Y-%m-%d'))
+        b = budget(d, settings())
+        if not b:
+            sys.exit('The internal SSD did not answer.')
+        print('Written so far: %s%s' % (size(b['life']) if b['life'] is not None else 'unknown, install smartmontools', ', %d%% worn' % b['worn'] if b['worn'] is not None else ''))
+        print('To last until %s: %s on a normal day, at most %s with downloads' % (time.strftime('%b %Y', time.localtime(b['end'])), size(b['normal']), size(b['most'])))
+        print('Today: %s, %s of it downloads. Limit today: %s' % (size(d['ssd']), size(b['downloads']), size(b['limit'])))
     elif do == 'drives':
         drives = log_drives()['drives']
         labels = {k: e.get('name') or e['model'] for k, e in drives.items()}

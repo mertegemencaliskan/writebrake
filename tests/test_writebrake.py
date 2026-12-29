@@ -118,6 +118,24 @@ class Memory(Base):
         wb.add(self.day, dict(ssd=50e6, swap=30e6, programs={}, seconds=8))
         self.assertEqual(self.day['swap'], 30e6)
 
+    def test_loaded_programs_that_no_longer_grow(self):
+        self.mem[self.p.pid] = 26 * GB
+        self.room = 5
+        self.go(25)
+        self.go(8, swap=300)                                   # under 3 GB of swap: not yet
+        self.assertEqual(self.log(), [])
+        self.go(8, swap=300)
+        self.assertEqual([x['what'] for x in self.log()], ['paused'])
+        self.assertIn('keeps swapping', self.log()[0]['why'])
+
+    def test_a_protected_giant_is_named(self):
+        self.mem[self.p.pid] = 26 * GB
+        self.room, self.why_not = 5, 'an app'
+        self.go(25)
+        self.go(12, swap=300)
+        self.assertEqual(len(self.said), 1)
+        self.assertIn('Quit one of these', self.said[0])
+
     def test_new_or_reused_pid_is_not_growth(self):
         self.go(2)
         self.mem.clear()
@@ -163,6 +181,32 @@ class Memory(Base):
         self.assertEqual([x['pid'] for x in wb.load(wb.HOME / 'paused.json', [])], [p2.pid])
         self.pauses.resume()
         self.assertEqual(sum(x['what'] == 'goes on' for x in self.log()), 2)
+
+
+class Budget(Base):
+    def test_limits_follow_the_drive(self):
+        normal, most = wb.day_limits(994e9, 30e12, 3652)
+        self.assertEqual((round(normal / 1e9), round(most / 1e9)), (59, 147))
+        self.assertLess(30e12 + most * 3652, 994e9 * 600)      # even the most, every day, stays inside the usual promise
+        self.assertLess(wb.day_limits(250e9, 0, 3652)[0], normal)
+        self.assertGreater(wb.day_limits(994e9, 900e12, 3652)[0], 0)   # an old drive still gets a limit
+
+    def test_downloads_raise_it_loops_do_not(self):
+        got = wb.downloaded({'curl': 9, 'Google Chrome': 5, 'loop.py': 50, 'wiki.py': 7},
+                            {'Google Chrome': {'Google Chrome → ~/Downloads': 3, 'Google Chrome → ~/Library/Caches': 2}, 'loop.py': {'loop.py → ~/x': 50}}, ['wiki.py'])
+        self.assertEqual(got, 19)
+
+    def test_one_line_a_day_and_never_over_the_most(self):
+        wb.save(wb.HOME / 'drives.json', dict(drives=dict(a=dict(internal=True, connected=True, first=int(wb.time.time()), counted=0, life=30 * 10 ** 12, worn=1))))
+        day = wb.new_day('2026-01-01')
+        day.update(ssd=10 ** 15, programs={'loop.py': 10 ** 15 - 5, 'curl': 5})
+        for _ in range(3):
+            wb.over_budget(day, self.conf, self.pauses)
+        self.assertEqual([x['what'] for x in self.log()], ['over the day limit'])
+        self.assertIn('loop.py', self.said[0])
+        day['programs'] = {'curl': 10 ** 15}
+        b = wb.budget(day, self.conf)
+        self.assertEqual(b['limit'], b['most'])
 
 
 class Writes(Base):
