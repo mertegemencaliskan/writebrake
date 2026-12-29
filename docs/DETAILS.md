@@ -62,7 +62,7 @@ It looks every two seconds at the files open for writing, so a file that is writ
 
 | Writer | Per day | What helped |
 |---|---|---|
-| Chrome, `segmentation_platform/ukm_db`: a 20 MB statistics file, rewritten all day | 2 to 4 GB | Start Chrome with `--disable-features=SegmentationPlatformUkmEngine` (Chrome 159; in a fresh profile the file was no longer created) |
+| Chrome, `segmentation_platform/ukm_db`: a 20 MB statistics file, rewritten all day | 2 to 4 GB | No safe fix yet. Do not switch it off with `--disable-features=SegmentationPlatformUkmEngine`: Chrome 159 crashes seconds after the start |
 | Swap, two AI programs loaded at once | up to 98 GB | Load one after the other; `when_low` |
 | A nightly backup built on the internal SSD | about 35 GB | Build it on an external drive, send only changes |
 
