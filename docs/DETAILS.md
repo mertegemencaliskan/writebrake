@@ -22,6 +22,7 @@ WriteBrake did not do this alone. Its numbers showed which of our own programs w
 |---|---|
 | `writebrake now` | Who writes to the SSD right now? |
 | `writebrake today` | Today's writes per program, swap, least room |
+| `writebrake budget` | How much can the SSD take a day, and where is today? |
 | `writebrake drives` | What did every drive write, today and in its whole life? |
 | `writebrake status` | What is paused, what happened? |
 | `writebrake on` / `off` | Pause programs / only watch |
@@ -33,6 +34,10 @@ WriteBrake did not do this alone. Its numbers showed which of our own programs w
 **Memory, every second.** Room is free memory plus the file cache macOS can drop at once. Below 3 GiB, or falling so fast that it will be gone in seconds, the worker program that grew most in the last 20 seconds is paused. It goes on when 7 GiB are free, at the latest after 15 minutes.
 
 **Writes, every two seconds.** A program that wrote more than 2 GB in 10 minutes, two minutes in a row, is paused for 10 minutes. The drive's own counter has to agree. Writes to external drives and disk images are taken off, and so is every byte in doubt.
+
+**The day.** A slow writer never trips the rule above, so the whole day has a limit too. We plan with 300 TB per TB of drive, half of what makers of consumer drives usually promise; Apple publishes no number, so this is a careful assumption. What is left is spread over `years` (10). A normal day gets 80 % of that pace, and downloads raise the limit by their own size, up to twice the pace. Example: 1 TB, 30 TB written, ten years: 59 GB on a normal day, 147 GB at most. Over the limit you get one notification with names; nothing is paused for it. Add your own download programs or folders with `downloads`.
+
+**Loaded and stuck.** When macOS has swapped 3 GB while memory is short, the largest worker program is paused even if it no longer grows. If none may be paused, the largest programs are named.
 
 **Who can be paused.** Only worker programs of your user: Python, Node, ffmpeg, Blender, compilers, downloads. Apps, macOS, shells, databases, backups, MCP servers and coding agents are reported and left alone. Add your own with `may_pause` and `never_pause`.
 
