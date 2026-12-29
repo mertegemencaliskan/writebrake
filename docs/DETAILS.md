@@ -58,6 +58,14 @@ Under a large writer, `now` and `today` list the program inside it and the folde
 
 It looks every two seconds at the files open for writing, so a file that is written and closed in between shows the program without its folder. Folder names stay on your Mac, in the `days` folder. File names and arguments are never saved.
 
+## Culprits we found
+
+| Writer | Per day | What helped |
+|---|---|---|
+| Chrome, `segmentation_platform/ukm_db`: a 20 MB statistics file, rewritten all day | 2 to 4 GB | Start Chrome with `--disable-features=SegmentationPlatformUkmEngine` (Chrome 159; in a fresh profile the file was no longer created) |
+| Swap, two AI programs loaded at once | up to 98 GB | Load one after the other; `when_low` |
+| A nightly backup built on the internal SSD | about 35 GB | Build it on an external drive, send only changes |
+
 ## Drives
 
 `drives.json` lists every drive, internal and external. [Jarvis Switch](https://github.com/mertegemencaliskan/jarvis-switch) shows it in the menu bar and on the phone. The whole-life total comes from the drive itself and needs `brew install smartmontools`; many USB cases do not pass it on, then WriteBrake counts from the first day it saw the drive.
